@@ -34,12 +34,12 @@ import pandas as pd
 
 # ------------------------------------------------------------------ AYARLAR (YENİ İNTRADAY SWING KURGUSU)
 DILIMLER = [
-    # (etiket, mum aralığı, PUANLANAN mum sayısı, ağırlık) - toplam ağırlık 100
-    ("8 Saat", "15m", 32, 7.0),
-    ("4 Saat", "5m", 48, 18.0),
-    ("2 Saat", "5m", 24, 40.0),
-    ("1 Saat", "5m", 12, 22.0),
-    ("30 Dakika", "3m", 10, 13.0),
+    # Önümüzdeki 1 saatlik işlem yönünde 2s/1s/30dk ana belirleyicidir.
+    ("8 Saat", "15m", 32, 3.0),
+    ("4 Saat", "5m", 48, 7.0),
+    ("2 Saat", "5m", 24, 30.0),
+    ("1 Saat", "5m", 12, 35.0),
+    ("30 Dakika", "3m", 10, 25.0),
 ]
 # EMA50'nin ~%98 oturması için puanlanan mumların öncesine eklenen geçmiş mum sayısı (EMA/RSI/ATR için)
 ISITMA_MUM = 100
@@ -83,7 +83,7 @@ MIKNATIS_KUTLE = {"hi": 0.7, "lo": 0.7, 0.236: 0.6, 0.382: 0.8, 0.5: 1.0, 0.618:
 # ------------------------------------------------------------------ R/R (ÇAN EĞRİSİ) SEÇİCİ
 # Puan -> (stop %, hedef %) fiyat mesafesi. 75 puan merkezdir.
 # Bu değerler sermaye riski değildir; pozisyon büyüklüğü ayrıca risk_kapasitesi() ile sınırlanır.
-RISK_HEDEF_ANCHORS = ((50.0, 0.30, 0.40), (75.0, 0.45, 0.65), (100.0, 0.25, 0.30))
+RISK_HEDEF_ANCHORS = ((50.0, 0.20, 0.30), (75.0, 0.25, 0.38), (100.0, 0.18, 0.27))
 
 def _oran_sec(puan):
     """Puanı 50-100 bandında doğrusal ara değerleyerek stop/hedef yüzdesi döndürür."""
@@ -211,11 +211,29 @@ def pencere_analiz(df, n_skor=None):
     net_hareket = float(cl.iloc[-1] - cl.iloc[0])
     verimlilik = (abs(net_hareket) / yol) if yol > 0 else 0.0
     s_trend = float(np.sign(net_hareket)) * min(1.0, verimlilik / VERIMLILIK_TAM)
+
+    # Dönüş/düzeltme algısı: sert son hareket + RSI yorulması + RSI yön değişimi.
+    # Tek başına RSI aşırılığı trendi tersine çevirmez; fiyat hareketi ve RSI dönüşü birlikte aranır.
+    s_donus = 0.0
+    if len(cl) >= 7 and len(rsi_gecerli) >= 4 and atr > 0:
+        son_hareket = float(cl.iloc[-1] - cl.iloc[-7])
+        rsi_onceki = float(rsi_gecerli.iloc[-4])
+        rsi_yeni = float(rsi_gecerli.iloc[-1])
+        sertlik = min(1.0, abs(son_hareket) / max(atr * 1.25, 1e-12))
+        if son_hareket < 0 and rsi_yeni <= 38 and rsi_yeni > rsi_onceki:
+            s_donus = 0.85 * sertlik  # düşüş yoruluyor: olası LONG dönüşü
+        elif son_hareket > 0 and rsi_yeni >= 62 and rsi_yeni < rsi_onceki:
+            s_donus = -0.85 * sertlik  # yükseliş yoruluyor: olası SHORT dönüşü
+
+    # Dönüş sinyali yalnızca son pencerenin puanını etkiler; ana trend geçmişi silinmez.
+    s_govde = 0.85 * s_govde + 0.15 * s_donus
+    s_rsi = _kenet(0.80 * s_rsi + 0.20 * s_donus)
     return {
         "s": {"govde": s_govde, "ema": s_ema, "rsi": s_rsi, "fib": s_fib, "mik": s_mik, "trend": s_trend},
         "y_adet": int((govde > 0).sum()), "k_adet": int((govde < 0).sum()),
         "detay": {"rsi": rsi_now, "atr": atr, "geri_cekilme": geri_cekilme, "bacak": bacak,
                   "ema7": ema7, "ema14": ema14, "ema21": ema21, "verimlilik": verimlilik,
+                  "donus_sinyali": round(s_donus, 3),
                   "veri_gecerli": True, "veri_nedeni": None,
                   "mum_sayisi": len(tam), "skorlanan_mum": len(d)},
     }
@@ -394,13 +412,23 @@ def otomatik_islem_kontrol(df, yon, atr_asiri=2.2, ani_sicrama=2.5, seviye_atr=0
     rsi_oy = rsi_ivme or rsi_seviye
     fiyat_ivme = float(c.iloc[-2]) > float(c.iloc[-5]) if long else float(c.iloc[-2]) < float(c.iloc[-5])
     teyit_sayisi = int(ema_oy) + int(rsi_oy) + int(fiyat_ivme)
-    if teyit_sayisi < 2:
+
+    # Son ~30 dakikada sert hareketin yorulması: karşı yön için kontrollü dönüş yolu.
+    # LONG: sert düşüş + RSI düşük ve yukarı dönüyor. SHORT: sert yükseliş + RSI yüksek ve aşağı dönüyor.
+    son30_degisim = float(c.iloc[-2] - c.iloc[-8]) if len(c) >= 8 else 0.0
+    rsi_donus = float(rsi_ser.iloc[-2] - rsi_ser.iloc[-5]) if len(rsi_ser) >= 5 else 0.0
+    sert_esik = max(atr * 1.10, float(c.iloc[-8]) * 0.0012) if len(c) >= 8 else atr * 1.10
+    donus_teyidi = ((son30_degisim < -sert_esik and rsi <= 40 and rsi_donus > 0) if long
+                    else (son30_degisim > sert_esik and rsi >= 60 and rsi_donus < 0))
+    if teyit_sayisi < 2 and not donus_teyidi:
         nedenler.append(
             f"{'LONG' if long else 'SHORT'} yön teyidi zayıf: EMA/RSI/fiyat teyitlerinden yalnızca "
-            f"{teyit_sayisi}/3 destekli (RSI {rsi:.1f})"
+            f"{teyit_sayisi}/3 destekli (RSI {rsi:.1f}); dönüş teyidi de yok"
         )
+    elif donus_teyidi and teyit_sayisi < 2:
+        uyarilar.append(f"Son 30 dakikada olası dönüş teyidi var (RSI {rsi:.1f}); ana trend değişimi ayrıca izlenmeli")
     elif teyit_sayisi < 3:
-        uyarilar.append(f"Yön teyidi kısmi: {teyit_sayisi}/3 (RSI {rsi:.1f}); yön paneldeki matris önerisiyle aynı")
+        uyarilar.append(f"Yön teyidi kısmi: {teyit_sayisi}/3 (RSI {rsi:.1f})")
 
     # Fibonacci yakınlığı tek başına engel değildir; yalnızca uyarı üretir.
     hi, lo, fiyat = float(h.iloc[-22:-2].max()), float(l.iloc[-22:-2].min()), float(c.iloc[-2])
@@ -420,7 +448,8 @@ def otomatik_islem_kontrol(df, yon, atr_asiri=2.2, ani_sicrama=2.5, seviye_atr=0
     return {
         "izin": not nedenler, "nedenler": nedenler, "uyarilar": uyarilar,
         "atr": atr, "fiyat": fiyat, "rsi": rsi, "yon_teyit": teyit_sayisi,
-        "ema_teyit": bool(ema_oy), "rsi_teyit": bool(rsi_oy), "fiyat_teyit": bool(fiyat_ivme)
+        "ema_teyit": bool(ema_oy), "rsi_teyit": bool(rsi_oy), "fiyat_teyit": bool(fiyat_ivme),
+        "donus_teyidi": bool(donus_teyidi), "son30_degisim": son30_degisim
     }
 
 
@@ -435,13 +464,21 @@ def volatilite_stop_hedef(df, yon, giris, puan, atr_katsayi=1.6):
     swing_low = float(d["Low"].astype(float).tail(20).min())
     swing_high = float(d["High"].astype(float).tail(20).max())
     atr_pct = atr / float(giris) * 100.0
-    mesafe_pct = max(stop_pct, atr_pct * atr_katsayi)
-    # Swing seviyesi ATR tamponunun gerisinde olmalı; stop hiçbir zaman girişin yanlış tarafına geçmez.
+    # Stop mesafesi hedefin %75'ini aşamaz. Teknik swing bunun dışındaysa
+    # yapay dar stop üretmek yerine sinyal güvenli kabul edilmez.
+    azami_stop_pct = hedef_pct * 0.75
+    mesafe_pct = max(stop_pct, atr_pct * min(float(atr_katsayi), 1.0))
+    if mesafe_pct > azami_stop_pct:
+        return None
     if long:
-        stop = min(float(giris) * (1-mesafe_pct/100), swing_low - 0.25*atr)
+        stop = float(giris) * (1-mesafe_pct/100)
+        if swing_low < stop:
+            return None
         hedef = float(giris) * (1+hedef_pct/100)
     else:
-        stop = max(float(giris) * (1+mesafe_pct/100), swing_high + 0.25*atr)
+        stop = float(giris) * (1+mesafe_pct/100)
+        if swing_high > stop:
+            return None
         hedef = float(giris) * (1-hedef_pct/100)
     gercek_stop_pct = abs(float(giris) - float(stop)) / float(giris) * 100.0
     return float(stop), float(hedef), float(atr), float(gercek_stop_pct)

@@ -1184,15 +1184,15 @@ def _matris_puanlari(sembol_istek):
     nihai_long, nihai_short = sonuc["nihai_long"], sonuc["nihai_short"]
     min_esik_degeri = aktif_min_puan_esigi_getir()
 
-    if nihai_long >= min_esik_degeri:
-        nihai_puan = nihai_long
+    # LONG ve SHORT puanları bağımsızdır. İkisi de eşik üstündeyse
+    # panel daima daha yüksek teyit puanına sahip yönü göstermelidir.
+    # Böylece önceki LONG/SHORT dalı yön değişimini maskelemez.
+    if nihai_long >= nihai_short:
         aktif_yon = "Long"
-    elif nihai_short >= min_esik_degeri:
-        nihai_puan = nihai_short
-        aktif_yon = "Short"
+        nihai_puan = round(nihai_long, 2)
     else:
-        nihai_puan = round(max(nihai_long, nihai_short), 2)
-        aktif_yon = "Long" if nihai_long >= nihai_short else "Short"
+        aktif_yon = "Short"
+        nihai_puan = round(nihai_short, 2)
     return nihai_puan, aktif_yon, nihai_long, nihai_short, zaman_katkilari
 
 def kurgusal_matris_hesapla(coin_symbol):
@@ -1546,6 +1546,7 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             print(f"Engellenen sinyal kayıt hatası: {_log_hata}")
         return False, f"🛡️ Otomatik koruma: işlem engellendi. {_neden}"
 
+    _koruma_uyarilari = _koruma.get("uyarilar", [])
     # ATR/swing stop: stop genişledikçe pozisyon marjini aynı oranda küçültülür; parasal risk büyütülmez.
     try:
         _dinamik = matris_motoru.volatilite_stop_hedef(_koruma_mumlari, yon, float(giris_fiyat), float(matris_puan), 1.6)
@@ -1558,6 +1559,9 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
     except Exception as _stop_hata:
         return False, f"Dinamik stop hesaplanamadı; güvenlik için işlem açılmadı: {_stop_hata}"
 
+    _koruma_uyari_metin = (" ⚠️ " + "; ".join(_koruma_uyarilari)) if _koruma_uyarilari else ""
+    if _koruma_uyarilari:
+        print("Otomatik koruma uyarısı: " + "; ".join(_koruma_uyarilari))
     df = islem_gecmisi_getir()
     toplam_kasa_risk, _, mevcut_bakiye, _, _ = bakiye_durumunu_getir()
     # Kaldıraç: coinde açık pozisyon varsa onunki korunur, yoksa seçilen değer kullanılır (1..KALDIRAC_MAX)
@@ -1660,7 +1664,7 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             return False, "⚠️ Ekleme Google Sheets'e yazılamadı!"
         islem_no = int(df.at[acik_islem_idx, "Islem_ID"])
         kasa_islem_ekle_deftere("Komisyon", -giris_kom, f"Giriş Komisyonu: #{islem_no} {coin}")
-        return True, f"🔄 {coin} pozisyonuna ekleme yapıldı! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "")
+        return True, f"🔄 {coin} pozisyonuna ekleme yapıldı! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "") + _koruma_uyari_metin
     else:
         min_esik_kontrol = aktif_min_puan_esigi_getir()
         if (matris_puan < min_esik_kontrol and not esik_atla) or "Nötr" in yon or "Beklemede" in yon:
@@ -1704,7 +1708,7 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         if not dataframe_guncelle_gsheets(df):
             return False, "⚠️ İşlem Google Sheets'e yazılamadı!"
         kasa_islem_ekle_deftere("Komisyon", -giris_kom, f"Giriş Komisyonu: #{yeni_id} {coin}")
-        return True, f"✅ {coin} emri {_lev:g}x kaldıraçla verildi! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "")
+        return True, f"✅ {coin} emri {_lev:g}x kaldıraçla verildi! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "") + _koruma_uyari_metin
 
 def _islem_acik_mi(durum):
     return not bool(durum_kapali_maskesi(pd.Series([durum])).iloc[0])
@@ -2716,6 +2720,13 @@ if kilit_acik:
 
             # --- Yön seçimi (renkli Long / Short kutuları): her zaman serbest ---
             _yon_key = f"islem_yonu_{secilen_coin}"
+            _onceki_oneri_key = f"onceki_matris_onerisi_{secilen_coin}"
+            _onceki_oneri = st.session_state.get(_onceki_oneri_key)
+            # Matris önerisi LONG <-> SHORT değiştiyse işlem paneli de otomatik
+            # yeni yöne döner. Öneri değişmedikçe kullanıcının manuel seçimi korunur.
+            if _onceki_oneri is not None and _onceki_oneri != onerilen_yon:
+                st.session_state[_yon_key] = onerilen_yon
+            st.session_state[_onceki_oneri_key] = onerilen_yon
             st.session_state.setdefault(_yon_key, onerilen_yon)
             secilen_yon = st.session_state[_yon_key]
             yon_manuel_ters = (secilen_yon != onerilen_yon)

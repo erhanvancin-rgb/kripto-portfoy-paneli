@@ -34,12 +34,13 @@ import pandas as pd
 
 # ------------------------------------------------------------------ AYARLAR (YENİ İNTRADAY SWING KURGUSU)
 DILIMLER = [
-    # Önümüzdeki 1 saatlik işlem yönünde 2s/1s/30dk ana belirleyicidir.
-    ("8 Saat", "15m", 32, 3.0),
-    ("4 Saat", "5m", 48, 7.0),
-    ("2 Saat", "5m", 24, 30.0),
-    ("1 Saat", "5m", 12, 35.0),
-    ("30 Dakika", "3m", 10, 25.0),
+    # Kullanıcının belirlediği ağırlıklar: toplam %100.
+    # 2 saat ana trend, 1 saat işlem yönü, 30 dakika kısa vadeli düzeltme/teyit.
+    ("8 Saat", "15m", 32, 7.0),
+    ("4 Saat", "5m", 48, 18.0),
+    ("2 Saat", "5m", 24, 40.0),
+    ("1 Saat", "5m", 12, 22.0),
+    ("30 Dakika", "3m", 10, 13.0),
 ]
 # EMA50'nin ~%98 oturması için puanlanan mumların öncesine eklenen geçmiş mum sayısı (EMA/RSI/ATR için)
 ISITMA_MUM = 100

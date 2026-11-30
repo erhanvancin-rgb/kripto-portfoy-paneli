@@ -1097,7 +1097,7 @@ import numpy as np
 
 # Puan -> (stop %, hedef %) fiyat mesafesi. 75 puan merkezli, 50-100 arası doğrusal geçiş.
 # Bu yüzdeler sermaye riski değildir; işlem büyüklüğü ayrıca risk_kapasitesi() ile kontrol edilir.
-RISK_HEDEF_ANCHORS = ((50.0, 0.30, 0.40), (75.0, 0.45, 0.65), (100.0, 0.25, 0.30))
+RISK_HEDEF_ANCHORS = ((50.0, 0.20, 0.30), (75.0, 0.25, 0.38), (100.0, 0.18, 0.27))
 
 def calculate_coin_metrics_by_score(matris_puani):
     """Matris puanına göre fiyat bazlı stop ve hedef yüzdesi üretir."""
@@ -1556,12 +1556,12 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
     _koruma_uyarilari = _koruma.get("uyarilar", [])
     # ATR/swing stop: stop genişledikçe pozisyon marjini aynı oranda küçültülür; parasal risk büyütülmez.
     try:
-        _dinamik = matris_motoru.volatilite_stop_hedef(_koruma_mumlari, yon, float(giris_fiyat), float(matris_puan), 1.6)
-        if _dinamik:
-            _yeni_stop, _yeni_hedef, _atr_deger, _stop_mesafe = _dinamik
-            # Kullanıcının girdiği teminat korunur. ATR yalnızca teknik stop/hedef
-            # seviyelerini günceller; pozisyon büyüklüğünü otomatik küçültmez.
-            stop, kar_al = _yeni_stop, _yeni_hedef
+        _dinamik = matris_motoru.volatilite_stop_hedef(_koruma_mumlari, yon, float(giris_fiyat), float(matris_puan), 1.0)
+        if not _dinamik:
+            return False, "Stop/hedef dengesi uygun değil: teknik stop riski hedef kârın %75'inden düşük tutulamıyor. İşlem açılmadı."
+        _yeni_stop, _yeni_hedef, _atr_deger, _stop_mesafe = _dinamik
+        # Kullanıcının seçtiği teminat aynen korunur; otomatik küçültme yapılmaz.
+        stop, kar_al = _yeni_stop, _yeni_hedef
     except Exception as _stop_hata:
         return False, f"Dinamik stop hesaplanamadı; güvenlik için işlem açılmadı: {_stop_hata}"
 

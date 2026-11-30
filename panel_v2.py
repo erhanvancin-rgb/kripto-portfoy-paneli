@@ -332,7 +332,12 @@ def beklenen_ve_olasi(long_mi, miktar, giris, kar_al, stop, kaldirac=None):
     else:
         brut_kar = miktar * kaldirac * ((giris - kar_al) / giris)
         brut_stop = miktar * kaldirac * ((giris - stop) / giris)
-    return brut_kar - cikis_komisyonu(miktar, True, kaldirac), brut_stop - cikis_komisyonu(miktar, False, kaldirac)
+    # Açılış taker komisyonu + kapanış komisyonu birlikte gösterilir.
+    # Açılış komisyonu kasadan açılışta düşülür; burada yalnızca pozisyonun toplam net
+    # sonucunu göstermek için hesaba katılır, kapanış defterine tekrar yazılmaz.
+    giris_kom = giris_komisyonu(miktar, kaldirac)
+    return (brut_kar - giris_kom - cikis_komisyonu(miktar, True, kaldirac),
+            brut_stop - giris_kom - cikis_komisyonu(miktar, False, kaldirac))
 
 def canli_beklenen_olasi(row):
     """Açık işlem: hedef/stop değerlerini GÜNCEL kaldıraç ve komisyonla hesaplar."""
@@ -847,8 +852,10 @@ def pozisyon_karti_html(row, anl_f, logo_url, toplam_kasa):
     aralik = hedef - stop
     t_anlik = min(1.0, max(0.0, (anl_f - stop) / aralik)) if aralik else 0.5
     t_giris = min(1.0, max(0.0, (giris - stop) / aralik)) if aralik else 0.5
-    stopa = abs(anl_f - stop) / anl_f * 100.0
-    hedefe = abs(hedef - anl_f) / anl_f * 100.0
+    # Stop/hedef yüzdeleri giriş fiyatına göre hesaplanır; böylece emir kartındaki
+    # risk yüzdesi, açılışta kullanılan stop/target mesafesiyle aynı referansı kullanır.
+    stopa = abs(giris - stop) / giris * 100.0 if giris > 0 else 0.0
+    hedefe = abs(giris - hedef) / giris * 100.0 if giris > 0 else 0.0
 
     islem_risk = stop_riski(miktar, giris, stop, lev)
     islem_limit = max(0.0, float(toplam_kasa)) * ISLEM_BASINA_RISK_YUZDE / 100.0
@@ -868,7 +875,7 @@ def pozisyon_karti_html(row, anl_f, logo_url, toplam_kasa):
             '<div class="range-wrap"><div class="range-bar">'
             f'<div class="range-tick" style="left:{t_giris*100:.1f}%"></div><div class="range-dot" style="left:{t_anlik*100:.1f}%"></div></div>'
             f'<div class="range-lbl"><span style="color:{RENK_KIRMIZI}">Stop {_fmt_fiyat(stop)}</span><span style="color:{RENK_YESIL}">Hedef {_fmt_fiyat(hedef)}</span></div>'
-            f'<div class="range-dist"><span>Stopa %{stopa:.2f}</span><span class="range-mid">{_fmt_fiyat(anl_f)}</span><span>Hedefe %{hedefe:.2f}</span></div></div>'
+            f'<div class="range-dist"><span>Girişe göre stop %{stopa:.2f}</span><span class="range-mid">{_fmt_fiyat(anl_f)}</span><span>Girişe göre hedef %{hedefe:.2f}</span></div></div>'
             f'<div class="pos-meta"><span>Giriş <b>{_fmt_fiyat(giris)}</b></span><span>Teminat <b>{miktar:,.2f} $</b></span></div>'
             f'<div class="pos-meta"><span>Beklenen kâr <b style="color:{RENK_YESIL}">{canli_beklenen_olasi(row)[0]:+,.2f} $</b></span>'
             f'<span>Olası stop <b style="color:{RENK_KIRMIZI}">{canli_beklenen_olasi(row)[1]:+,.2f} $</b></span></div>'
@@ -1571,9 +1578,6 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         _acik_c = _acik_l[(_acik_l["Coin"] == coin) & _acik_l["Yon"].astype(str).str.contains("Long" if "Long" in yon else "Short", regex=False)]
         if not _acik_c.empty:
             _lev = satir_kaldiraci(_acik_c.iloc[0])
-    gereken_nakit = islem_miktari + giris_komisyonu(islem_miktari, _lev)
-    if round(gereken_nakit, 2) > round(mevcut_bakiye, 2):
-        return False, f"Bakiye yetersiz! Mevcut Bakiye: {mevcut_bakiye:.2f} $, Girilen: {islem_miktari:.2f} $ + giriş komisyonu {giris_komisyonu(islem_miktari, _lev):.2f} $"
     if islem_miktari <= 0:
         return False, "İşlem miktarı 0 $'dan büyük olmalıdır!"
 
@@ -1614,35 +1618,58 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             yeni_dt = suan_tr.replace(tzinfo=None)
 
         dakika_farki_yeni = max(0.0, (yeni_dt - eski_dt).total_seconds() / 60.0)
-        yeni_toplam_miktar = eski_miktar + islem_miktari
-        agirlikli_dakika = ((0.0 * eski_miktar) + (dakika_farki_yeni * islem_miktari)) / yeni_toplam_miktar
-        
-        hesaplanan_yeni_dt = eski_dt + timedelta(minutes=agirlikli_dakika)
-        yeni_acilis_zamani_str = hesaplanan_yeni_dt.strftime("%d.%m.%Y %H:%M")
-
-        eski_matris_rh = str(df.loc[acik_islem_idx, "Matris_Puan_RH"])
-        try:
-            eski_puan = float(eski_matris_rh.split()[0].replace(",", "."))
-        except:
-            eski_puan = matris_puan
-
-        yeni_agirlikli_ortalama = ((eski_miktar * eski_giris) + (islem_miktari * giris_fiyat)) / yeni_toplam_miktar
-        yeni_agirlikli_puan = ((eski_miktar * eski_puan) + (islem_miktari * matris_puan)) / yeni_toplam_miktar
-
+        # Risk limiti pozisyonun TAMAMI için uygulanır. Eklenen tutar, yeni ağırlıklı
+        # giriş ve buna bağlı stop seviyesi üzerinden tekrar tekrar doğrulanır.
+        talep_edilen_ek = float(islem_miktari)
+        ek_tutar = talep_edilen_ek
+        kap = None
+        for _risk_iter in range(20):
+            yeni_toplam_miktar = eski_miktar + ek_tutar
+            if yeni_toplam_miktar <= 0:
+                return False, "Risk sınırı nedeniyle eklenecek güvenli tutar kalmadı."
+            yeni_agirlikli_ortalama = ((eski_miktar * eski_giris) + (ek_tutar * giris_fiyat)) / yeni_toplam_miktar
+            yeni_agirlikli_puan = ((eski_miktar * eski_puan) + (ek_tutar * matris_puan)) / yeni_toplam_miktar
+            stop_uzde_guncel, hedef_carpan_guncel, rh_guncel_metin = calculate_coin_metrics_by_score(yeni_agirlikli_puan)
+            if "Long" in eski_yon:
+                yeni_stop = yeni_agirlikli_ortalama * (1.0 - stop_uzde_guncel / 100.0)
+                yeni_kar_al = yeni_agirlikli_ortalama * (1.0 + hedef_carpan_guncel / 100.0)
+            else:
+                yeni_stop = yeni_agirlikli_ortalama * (1.0 + stop_uzde_guncel / 100.0)
+                yeni_kar_al = yeni_agirlikli_ortalama * (1.0 - hedef_carpan_guncel / 100.0)
+            kap = risk_kapasitesi(toplam_kasa_risk, df, coin, yeni_agirlikli_ortalama, yeni_stop, _lev, eski_yon)
+            izin_verilen_toplam = min(kap["azami"], kap["tavan"])
+            izin_verilen_ek = max(0.0, izin_verilen_toplam - eski_miktar)
+            if ek_tutar <= izin_verilen_ek + 0.005:
+                break
+            ek_tutar = izin_verilen_ek
+        if ek_tutar <= 0.005:
+            return False, (f"🛡️ Risk sınırı: bu açık pozisyona ekleme yapılamaz. "
+                           f"Mevcut teminat {eski_miktar:.2f} $, izin verilen toplam {min(kap['azami'], kap['tavan']):.2f} $.")
+        # Son miktarla nihai seviyeleri ve P/L'yi kesinleştir.
+        yeni_toplam_miktar = eski_miktar + ek_tutar
+        yeni_agirlikli_ortalama = ((eski_miktar * eski_giris) + (ek_tutar * giris_fiyat)) / yeni_toplam_miktar
+        yeni_agirlikli_puan = ((eski_miktar * eski_puan) + (ek_tutar * matris_puan)) / yeni_toplam_miktar
         stop_uzde_guncel, hedef_carpan_guncel, rh_guncel_metin = calculate_coin_metrics_by_score(yeni_agirlikli_puan)
-
         if "Long" in eski_yon:
             yeni_stop = yeni_agirlikli_ortalama * (1.0 - stop_uzde_guncel / 100.0)
             yeni_kar_al = yeni_agirlikli_ortalama * (1.0 + hedef_carpan_guncel / 100.0)
         else:
             yeni_stop = yeni_agirlikli_ortalama * (1.0 + stop_uzde_guncel / 100.0)
             yeni_kar_al = yeni_agirlikli_ortalama * (1.0 - hedef_carpan_guncel / 100.0)
-            
+        # Yazmadan önce nihai birleşik pozisyonu tekrar doğrula (yuvarlama dahil).
+        kap_son = risk_kapasitesi(toplam_kasa_risk, df, coin, yeni_agirlikli_ortalama, yeni_stop, _lev, eski_yon)
+        nihai_risk = stop_riski(yeni_toplam_miktar, yeni_agirlikli_ortalama, yeni_stop, _lev)
+        if (nihai_risk > min(kap_son["islem_limit"], kap_son["kalan_toplam_risk"]) + 0.02
+                or yeni_toplam_miktar > kap_son["tavan"] + 0.005):
+            return False, "🛡️ Son risk doğrulaması geçmedi; pozisyon değiştirilmedi. Daha düşük ek tutarla tekrar deneyin."
         beklenen_kar, olasi_stop = beklenen_ve_olasi("Long" in eski_yon, yeni_toplam_miktar, yeni_agirlikli_ortalama, yeni_kar_al, yeni_stop, _lev)
-
-        kap = risk_kapasitesi(toplam_kasa_risk, df, coin, yeni_agirlikli_ortalama, yeni_stop, _lev, eski_yon)
-        # Risk/teminat tavanı bilgilendirme amaçlı hesaplanır; emir bloke edilmez.
-        _risk_asildi = yeni_toplam_miktar > kap["azami"] + 0.005 or yeni_toplam_miktar > kap["tavan"] + 0.005
+        _risk_asildi = False
+        if ek_tutar < talep_edilen_ek - 0.005:
+            islem_miktari = ek_tutar
+        gereken_nakit = ek_tutar + giris_komisyonu(ek_tutar, _lev)
+        if round(gereken_nakit, 2) > round(mevcut_bakiye, 2):
+            return False, (f"Bakiye yetersiz! Güvenli ek tutar {ek_tutar:.2f} $ + giriş komisyonu "
+                           f"{giris_komisyonu(ek_tutar, _lev):.2f} $, mevcut boş bakiye {mevcut_bakiye:.2f} $.")
 
         basamak = 4 if yeni_agirlikli_ortalama < 10 else 2
         matris_rh_metin = f"{yeni_agirlikli_puan:.2f} ({rh_guncel_metin})"
@@ -1664,7 +1691,8 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             return False, "⚠️ Ekleme Google Sheets'e yazılamadı!"
         islem_no = int(df.at[acik_islem_idx, "Islem_ID"])
         kasa_islem_ekle_deftere("Komisyon", -giris_kom, f"Giriş Komisyonu: #{islem_no} {coin}")
-        return True, f"🔄 {coin} pozisyonuna ekleme yapıldı! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "") + _koruma_uyari_metin
+        _ek_boyut_mesaji = (f" İstenen ek tutar {talep_edilen_ek:.2f} $, risk sınırı nedeniyle {ek_tutar:.2f} $ olarak uygulandı." if ek_tutar < talep_edilen_ek - 0.005 else "")
+        return True, f"🔄 {coin} pozisyonuna ekleme yapıldı! Ek teminat: {ek_tutar:.2f} $. Giriş komisyonu: {giris_kom:.4f} $." + _ek_boyut_mesaji + _koruma_uyari_metin
     else:
         min_esik_kontrol = aktif_min_puan_esigi_getir()
         if (matris_puan < min_esik_kontrol and not esik_atla) or "Nötr" in yon or "Beklemede" in yon:
@@ -1674,9 +1702,20 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         beklenen_kar, olasi_stop = beklenen_ve_olasi("Long" in yon, islem_miktari, giris_fiyat, kar_al, stop, _lev)
 
         kap = risk_kapasitesi(toplam_kasa_risk, df, coin, giris_fiyat, stop, _lev, yon)
-        # Risk/teminat tavanı bilgilendirme amaçlı hesaplanır; emir bloke edilmez.
-        _risk_asildi = islem_miktari > kap["azami"] + 0.005 or islem_miktari > kap["tavan"] + 0.005
-
+        guvenli_azami = max(0.0, min(kap["azami"], kap["tavan"]))
+        talep_edilen_tutar = float(islem_miktari)
+        islem_miktari = min(talep_edilen_tutar, guvenli_azami)
+        if islem_miktari <= 0.005:
+            return False, (f"🛡️ Risk sınırı nedeniyle işlem açılamadı. Bu işlem için güvenli azami teminat "
+                           f"{guvenli_azami:.2f} $ (işlem riski limiti {kap['islem_limit']:.2f} $, "
+                           f"kalan toplam risk {kap['kalan_toplam_risk']:.2f} $).")
+        _risk_asildi = False
+        gereken_nakit = islem_miktari + giris_komisyonu(islem_miktari, _lev)
+        if round(gereken_nakit, 2) > round(mevcut_bakiye, 2):
+            return False, (f"Bakiye yetersiz! Risk sınırına göre güvenli teminat {islem_miktari:.2f} $ + "
+                           f"giriş komisyonu {giris_komisyonu(islem_miktari, _lev):.2f} $, "
+                           f"mevcut boş bakiye {mevcut_bakiye:.2f} $.")
+        beklenen_kar, olasi_stop = beklenen_ve_olasi("Long" in yon, islem_miktari, giris_fiyat, kar_al, stop, _lev)
         basamak = 4 if giris_fiyat < 10 else 2
         giris_kom = round(giris_komisyonu(islem_miktari, _lev), 4)
         matris_rh_metin = f"{matris_puan} ({risk_hedef_metin})"
@@ -1708,7 +1747,8 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         if not dataframe_guncelle_gsheets(df):
             return False, "⚠️ İşlem Google Sheets'e yazılamadı!"
         kasa_islem_ekle_deftere("Komisyon", -giris_kom, f"Giriş Komisyonu: #{yeni_id} {coin}")
-        return True, f"✅ {coin} emri {_lev:g}x kaldıraçla verildi! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "") + _koruma_uyari_metin
+        _boyut_mesaji = (f" İstenen {talep_edilen_tutar:.2f} $ tutar, risk sınırı nedeniyle {islem_miktari:.2f} $'a düşürüldü." if islem_miktari < talep_edilen_tutar - 0.005 else "")
+        return True, f"✅ {coin} emri {_lev:g}x kaldıraçla verildi! Teminat: {islem_miktari:.2f} $. Giriş komisyonu: {giris_kom:.4f} $." + _boyut_mesaji + _koruma_uyari_metin
 
 def _islem_acik_mi(durum):
     return not bool(durum_kapali_maskesi(pd.Series([durum])).iloc[0])
@@ -2818,7 +2858,7 @@ if kilit_acik:
 
             hesaplanan_tutar = min(100.0, float(mevcut_bakiye)) if acik_pozisyon_var else float(onerilen_tutar_hesap)
             guvenli_tutar = 0.0
-            max_tutar = float(mevcut_bakiye) if mevcut_bakiye > 0 else 99999.0
+            max_tutar = min(float(mevcut_bakiye), float(risk_eklenebilir)) if risk_eklenebilir is not None else (float(mevcut_bakiye) if mevcut_bakiye > 0 else 99999.0)
             if acik_pozisyon_var and risk_eklenebilir is not None:
                 hesaplanan_tutar = min(hesaplanan_tutar, float(risk_eklenebilir))
                 guvenli_tutar = max(0.0, float(hesaplanan_tutar))
@@ -2838,11 +2878,8 @@ if kilit_acik:
                         step=10.0,
                         key="manuel_girilen_tutar_input",
                     )
-                    risk_asimi_onay = st.checkbox(
-                        "⚠️ Risk sınırını aşarak ekle (bilinçli onay)" if acik_pozisyon_var else "⚠️ Risk sınırını aşarak işlem aç (bilinçli onay)",
-                        key=f"risk_asimi_{st.session_state.get('risk_asimi_sayac', 0)}",
-                        help="İşaretlersen bu emir için işlem başı ve toplam risk sınırı uygulanmaz; yalnızca bakiye kontrolü sürer. Her emirden sonra kutu sıfırlanır.",
-                    )
+                    risk_asimi_onay = False
+                    st.caption("🛡️ İşlem başı %1 ve toplam açık risk %3 sınırları zorunludur. Aşan tutar otomatik küçültülür; risk sınırı aşılamaz.")
                     _fb1, _fb2 = st.columns(2, gap="small")
                     with _fb1:
                         submit_islem = _form_butonu("🔄 Ekleme Yap" if acik_pozisyon_var else "🚀 İşlemi Başlat")

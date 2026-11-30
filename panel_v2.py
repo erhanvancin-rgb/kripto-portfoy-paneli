@@ -4,7 +4,7 @@ import threading
 import json
 import os
 import smtplib
-import matris_motoru
+import matris_motoru_yon_esitlemeli as matris_motoru
 import kasa_motoru
 import math
 from datetime import datetime, timedelta
@@ -332,7 +332,12 @@ def beklenen_ve_olasi(long_mi, miktar, giris, kar_al, stop, kaldirac=None):
     else:
         brut_kar = miktar * kaldirac * ((giris - kar_al) / giris)
         brut_stop = miktar * kaldirac * ((giris - stop) / giris)
-    return brut_kar - cikis_komisyonu(miktar, True, kaldirac), brut_stop - cikis_komisyonu(miktar, False, kaldirac)
+    # Açılış taker komisyonu + kapanış komisyonu birlikte gösterilir.
+    # Açılış komisyonu kasadan açılışta düşülür; burada yalnızca pozisyonun toplam net
+    # sonucunu göstermek için hesaba katılır, kapanış defterine tekrar yazılmaz.
+    giris_kom = giris_komisyonu(miktar, kaldirac)
+    return (brut_kar - giris_kom - cikis_komisyonu(miktar, True, kaldirac),
+            brut_stop - giris_kom - cikis_komisyonu(miktar, False, kaldirac))
 
 def canli_beklenen_olasi(row):
     """Açık işlem: hedef/stop değerlerini GÜNCEL kaldıraç ve komisyonla hesaplar."""
@@ -847,8 +852,10 @@ def pozisyon_karti_html(row, anl_f, logo_url, toplam_kasa):
     aralik = hedef - stop
     t_anlik = min(1.0, max(0.0, (anl_f - stop) / aralik)) if aralik else 0.5
     t_giris = min(1.0, max(0.0, (giris - stop) / aralik)) if aralik else 0.5
-    stopa = abs(anl_f - stop) / anl_f * 100.0
-    hedefe = abs(hedef - anl_f) / anl_f * 100.0
+    # Stop/hedef yüzdeleri giriş fiyatına göre hesaplanır; böylece emir kartındaki
+    # risk yüzdesi, açılışta kullanılan stop/target mesafesiyle aynı referansı kullanır.
+    stopa = abs(giris - stop) / giris * 100.0 if giris > 0 else 0.0
+    hedefe = abs(giris - hedef) / giris * 100.0 if giris > 0 else 0.0
 
     islem_risk = stop_riski(miktar, giris, stop, lev)
     islem_limit = max(0.0, float(toplam_kasa)) * ISLEM_BASINA_RISK_YUZDE / 100.0
@@ -868,7 +875,7 @@ def pozisyon_karti_html(row, anl_f, logo_url, toplam_kasa):
             '<div class="range-wrap"><div class="range-bar">'
             f'<div class="range-tick" style="left:{t_giris*100:.1f}%"></div><div class="range-dot" style="left:{t_anlik*100:.1f}%"></div></div>'
             f'<div class="range-lbl"><span style="color:{RENK_KIRMIZI}">Stop {_fmt_fiyat(stop)}</span><span style="color:{RENK_YESIL}">Hedef {_fmt_fiyat(hedef)}</span></div>'
-            f'<div class="range-dist"><span>Stopa %{stopa:.2f}</span><span class="range-mid">{_fmt_fiyat(anl_f)}</span><span>Hedefe %{hedefe:.2f}</span></div></div>'
+            f'<div class="range-dist"><span>Girişe göre stop %{stopa:.2f}</span><span class="range-mid">{_fmt_fiyat(anl_f)}</span><span>Girişe göre hedef %{hedefe:.2f}</span></div></div>'
             f'<div class="pos-meta"><span>Giriş <b>{_fmt_fiyat(giris)}</b></span><span>Teminat <b>{miktar:,.2f} $</b></span></div>'
             f'<div class="pos-meta"><span>Beklenen kâr <b style="color:{RENK_YESIL}">{canli_beklenen_olasi(row)[0]:+,.2f} $</b></span>'
             f'<span>Olası stop <b style="color:{RENK_KIRMIZI}">{canli_beklenen_olasi(row)[1]:+,.2f} $</b></span></div>'
@@ -945,9 +952,11 @@ from concurrent.futures import ThreadPoolExecutor
 from requests.adapters import HTTPAdapter
 
 _HTTP = requests.Session()
+_HTTP.headers.update({"User-Agent": "Mozilla/5.0 (compatible; KriptoPortfoyPanel/1.0)"})
 _HTTP.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=20))
 _SON_ENDPOINT = {"i": 0}   # son başarılı endpoint önce denenir
 _KLINE_SON_HATA = {}       # sembol/aralık bazında son veri çekme hatası
+_KLINE_VERI_KAYNAGI = {}   # Futures / Spot yedek kaynağını görünür tutar
 _BINANCE_API_HATA = ""
 
 def _binance_get_json(urls, timeout):
@@ -1006,40 +1015,59 @@ def fiyat_cek_binance(coin_symbol):
         pass
     return baz_fiyatlar.get(coin_symbol, 100.0)
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=45, show_spinner=False)
 def kline_cek_binance(coin_symbol, interval, limit):
+    """Önce USDT-M Futures, erişilemiyorsa Binance Spot mumlarını yedek kaynak olarak dener.
+
+    Her iki API de aynı OHLC şemasına dönüştürülür. Spot yedeği kullanıldığında kaynak
+    _KLINE_VERI_KAYNAGI içinde işaretlenir; veri yoksa sentetik mum üretip puanlamaya sokmaz.
+    """
     sym = coin_symbol.replace("/", "")
-    # USDT-M Futures mumları: sinyal/stop verisi işlem yapılan piyasa ile aynı olmalı.
-    endpoints = [
+    anahtar = f"{coin_symbol}|{interval}"
+    limit = max(10, min(int(limit), 1500))
+    futures_urls = [
         f"https://fapi.binance.com/fapi/v1/klines?symbol={sym}&interval={interval}&limit={limit}",
         f"https://fapi1.binance.com/fapi/v1/klines?symbol={sym}&interval={interval}&limit={limit}",
+        f"https://fapi2.binance.com/fapi/v1/klines?symbol={sym}&interval={interval}&limit={limit}",
+        f"https://fapi3.binance.com/fapi/v1/klines?symbol={sym}&interval={interval}&limit={limit}",
     ]
-    data = _binance_get_json(endpoints, 5)
-    anahtar = f"{coin_symbol}|{interval}"
-    if isinstance(data, list) and data:
-        try:
-            df = pd.DataFrame(
-                data,
-                columns=[
-                    "timestamp", "Open", "High", "Low", "Close", "Volume",
-                    "Close_Time", "QAV", "Num_Trades", "Taker_BBAV", "Taker_BQAV", "Ignore"
-                ],
-            )
-            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True).dt.tz_convert(TR_TZ)
-            for col in ["Open", "High", "Low", "Close"]:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-            df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=["Open", "High", "Low", "Close"])
-            df = df.sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
-            if len(df) >= 10:
-                _KLINE_SON_HATA.pop(anahtar, None)
-                return df[["timestamp", "Open", "High", "Low", "Close"]]
-            _KLINE_SON_HATA[anahtar] = f"Binance yalnızca {len(df)} geçerli mum döndürdü"
-        except Exception as e:
-            _KLINE_SON_HATA[anahtar] = f"Mum verisi ayrıştırılamadı: {type(e).__name__}: {e}"
-    elif isinstance(data, dict):
-        _KLINE_SON_HATA[anahtar] = f"Binance API: {str(data)[:180]}"
-    else:
-        _KLINE_SON_HATA[anahtar] = _BINANCE_API_HATA or "Binance Futures API yanıt vermedi veya erişim engellendi"
+    spot_urls = [
+        f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}",
+        f"https://api.binance.com/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}",
+    ]
+
+    son_hatalar = []
+    for kaynak, endpoints in (("USDT-M Futures", futures_urls), ("Binance Spot yedek", spot_urls)):
+        data = _binance_get_json(endpoints, 7)
+        if isinstance(data, list) and len(data) > 0:
+            try:
+                # Binance kline dizisi en az ilk 6 alanı içermelidir.
+                satirlar = [x[:6] for x in data if isinstance(x, (list, tuple)) and len(x) >= 6]
+                if not satirlar:
+                    raise ValueError("API mum listesi boş veya beklenen biçimde değil")
+                df = pd.DataFrame(satirlar, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"])
+                df["timestamp"] = pd.to_datetime(pd.to_numeric(df["timestamp"], errors="coerce"), unit="ms", utc=True).dt.tz_convert(TR_TZ)
+                for col in ("Open", "High", "Low", "Close"):
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
+                df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=["timestamp", "Open", "High", "Low", "Close"])
+                mantikli = (df["High"] >= df["Low"]) & (df["High"] >= df[["Open", "Close"]].max(axis=1)) & (df["Low"] <= df[["Open", "Close"]].min(axis=1))
+                df = df.loc[mantikli].sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+                if len(df) >= 10:
+                    _KLINE_SON_HATA.pop(anahtar, None)
+                    _KLINE_VERI_KAYNAGI[anahtar] = kaynak
+                    if kaynak != "USDT-M Futures":
+                        _KLINE_SON_HATA[anahtar] = "UYARI: Futures API erişilemedi; puanlama Binance Spot mumlarıyla yapılıyor."
+                    return df[["timestamp", "Open", "High", "Low", "Close"]]
+                son_hatalar.append(f"{kaynak}: yalnızca {len(df)} geçerli mum")
+            except Exception as e:
+                son_hatalar.append(f"{kaynak} ayrıştırma: {type(e).__name__}: {str(e)[:120]}")
+        elif isinstance(data, dict):
+            son_hatalar.append(f"{kaynak} API: {str(data)[:150]}")
+        else:
+            son_hatalar.append(f"{kaynak}: {_BINANCE_API_HATA or 'yanıt alınamadı'}")
+
+    _KLINE_VERI_KAYNAGI.pop(anahtar, None)
+    _KLINE_SON_HATA[anahtar] = " | ".join(son_hatalar)[:500] or "Binance mum verisi alınamadı"
     return pd.DataFrame(columns=["timestamp", "Open", "High", "Low", "Close"])
 
 @st.cache_data(ttl=30)
@@ -1163,15 +1191,15 @@ def _matris_puanlari(sembol_istek):
     nihai_long, nihai_short = sonuc["nihai_long"], sonuc["nihai_short"]
     min_esik_degeri = aktif_min_puan_esigi_getir()
 
-    if nihai_long >= min_esik_degeri:
-        nihai_puan = nihai_long
+    # LONG ve SHORT puanları bağımsızdır. İkisi de eşik üstündeyse
+    # panel daima daha yüksek teyit puanına sahip yönü göstermelidir.
+    # Böylece önceki LONG/SHORT dalı yön değişimini maskelemez.
+    if nihai_long >= nihai_short:
         aktif_yon = "Long"
-    elif nihai_short >= min_esik_degeri:
-        nihai_puan = nihai_short
-        aktif_yon = "Short"
+        nihai_puan = round(nihai_long, 2)
     else:
-        nihai_puan = round(max(nihai_long, nihai_short), 2)
-        aktif_yon = "Long" if nihai_long >= nihai_short else "Short"
+        aktif_yon = "Short"
+        nihai_puan = round(nihai_short, 2)
     return nihai_puan, aktif_yon, nihai_long, nihai_short, zaman_katkilari
 
 def kurgusal_matris_hesapla(coin_symbol):
@@ -1525,18 +1553,21 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             print(f"Engellenen sinyal kayıt hatası: {_log_hata}")
         return False, f"🛡️ Otomatik koruma: işlem engellendi. {_neden}"
 
+    _koruma_uyarilari = _koruma.get("uyarilar", [])
     # ATR/swing stop: stop genişledikçe pozisyon marjini aynı oranda küçültülür; parasal risk büyütülmez.
     try:
         _dinamik = matris_motoru.volatilite_stop_hedef(_koruma_mumlari, yon, float(giris_fiyat), float(matris_puan), 1.6)
         if _dinamik:
             _yeni_stop, _yeni_hedef, _atr_deger, _stop_mesafe = _dinamik
-            _eski_mesafe = abs(float(giris_fiyat) - float(stop)) / float(giris_fiyat) * 100.0
-            if _stop_mesafe > 0 and _eski_mesafe > 0 and _stop_mesafe > _eski_mesafe:
-                islem_miktari = float(islem_miktari) * (_eski_mesafe / _stop_mesafe)
+            # Kullanıcının girdiği teminat korunur. ATR yalnızca teknik stop/hedef
+            # seviyelerini günceller; pozisyon büyüklüğünü otomatik küçültmez.
             stop, kar_al = _yeni_stop, _yeni_hedef
     except Exception as _stop_hata:
         return False, f"Dinamik stop hesaplanamadı; güvenlik için işlem açılmadı: {_stop_hata}"
 
+    _koruma_uyari_metin = (" ⚠️ " + "; ".join(_koruma_uyarilari)) if _koruma_uyarilari else ""
+    if _koruma_uyarilari:
+        print("Otomatik koruma uyarısı: " + "; ".join(_koruma_uyarilari))
     df = islem_gecmisi_getir()
     toplam_kasa_risk, _, mevcut_bakiye, _, _ = bakiye_durumunu_getir()
     # Kaldıraç: coinde açık pozisyon varsa onunki korunur, yoksa seçilen değer kullanılır (1..KALDIRAC_MAX)
@@ -1546,9 +1577,6 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         _acik_c = _acik_l[(_acik_l["Coin"] == coin) & _acik_l["Yon"].astype(str).str.contains("Long" if "Long" in yon else "Short", regex=False)]
         if not _acik_c.empty:
             _lev = satir_kaldiraci(_acik_c.iloc[0])
-    gereken_nakit = islem_miktari + giris_komisyonu(islem_miktari, _lev)
-    if round(gereken_nakit, 2) > round(mevcut_bakiye, 2):
-        return False, f"Bakiye yetersiz! Mevcut Bakiye: {mevcut_bakiye:.2f} $, Girilen: {islem_miktari:.2f} $ + giriş komisyonu {giris_komisyonu(islem_miktari, _lev):.2f} $"
     if islem_miktari <= 0:
         return False, "İşlem miktarı 0 $'dan büyük olmalıdır!"
 
@@ -1568,6 +1596,11 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         eski_miktar = float(df.loc[acik_islem_idx, "Islem_Miktari"])
         eski_yon = str(df.loc[acik_islem_idx, "Yon"])
         eski_zaman_str = str(df.loc[acik_islem_idx, "Acilis_Zamani"])
+        try:
+            _eski_puan_eslesme = re.search(r"[-+]?\d+(?:[.,]\d+)?", str(df.loc[acik_islem_idx, "Matris_Puan_RH"]))
+            eski_puan = float(_eski_puan_eslesme.group(0).replace(",", ".")) if _eski_puan_eslesme else float(matris_puan)
+        except Exception:
+            eski_puan = float(matris_puan)
 
         gercek_zaman_str = eski_zaman_str
         try:
@@ -1589,35 +1622,33 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             yeni_dt = suan_tr.replace(tzinfo=None)
 
         dakika_farki_yeni = max(0.0, (yeni_dt - eski_dt).total_seconds() / 60.0)
-        yeni_toplam_miktar = eski_miktar + islem_miktari
-        agirlikli_dakika = ((0.0 * eski_miktar) + (dakika_farki_yeni * islem_miktari)) / yeni_toplam_miktar
-        
-        hesaplanan_yeni_dt = eski_dt + timedelta(minutes=agirlikli_dakika)
-        yeni_acilis_zamani_str = hesaplanan_yeni_dt.strftime("%d.%m.%Y %H:%M")
-
-        eski_matris_rh = str(df.loc[acik_islem_idx, "Matris_Puan_RH"])
-        try:
-            eski_puan = float(eski_matris_rh.split()[0].replace(",", "."))
-        except:
-            eski_puan = matris_puan
-
-        yeni_agirlikli_ortalama = ((eski_miktar * eski_giris) + (islem_miktari * giris_fiyat)) / yeni_toplam_miktar
-        yeni_agirlikli_puan = ((eski_miktar * eski_puan) + (islem_miktari * matris_puan)) / yeni_toplam_miktar
-
+        # Ek teminat kullanıcının girdiği tutardır; risk limiti bu tutarı küçültmez.
+        talep_edilen_ek = float(islem_miktari)
+        ek_tutar = talep_edilen_ek
+        yeni_toplam_miktar = eski_miktar + ek_tutar
+        if yeni_toplam_miktar <= 0:
+            return False, "Toplam pozisyon teminatı 0 $'dan büyük olmalıdır."
+        yeni_agirlikli_ortalama = ((eski_miktar * eski_giris) + (ek_tutar * giris_fiyat)) / yeni_toplam_miktar
+        yeni_agirlikli_puan = ((eski_miktar * eski_puan) + (ek_tutar * matris_puan)) / yeni_toplam_miktar
         stop_uzde_guncel, hedef_carpan_guncel, rh_guncel_metin = calculate_coin_metrics_by_score(yeni_agirlikli_puan)
-
         if "Long" in eski_yon:
             yeni_stop = yeni_agirlikli_ortalama * (1.0 - stop_uzde_guncel / 100.0)
             yeni_kar_al = yeni_agirlikli_ortalama * (1.0 + hedef_carpan_guncel / 100.0)
         else:
             yeni_stop = yeni_agirlikli_ortalama * (1.0 + stop_uzde_guncel / 100.0)
             yeni_kar_al = yeni_agirlikli_ortalama * (1.0 - hedef_carpan_guncel / 100.0)
-            
-        beklenen_kar, olasi_stop = beklenen_ve_olasi("Long" in eski_yon, yeni_toplam_miktar, yeni_agirlikli_ortalama, yeni_kar_al, yeni_stop, _lev)
-
-        kap = risk_kapasitesi(toplam_kasa_risk, df, coin, yeni_agirlikli_ortalama, yeni_stop, _lev, eski_yon)
-        # Risk/teminat tavanı bilgilendirme amaçlı hesaplanır; emir bloke edilmez.
-        _risk_asildi = yeni_toplam_miktar > kap["azami"] + 0.005 or yeni_toplam_miktar > kap["tavan"] + 0.005
+        nihai_risk = stop_riski(yeni_toplam_miktar, yeni_agirlikli_ortalama, yeni_stop, _lev)
+        _risk_asildi = False
+        try:
+            _risk_bilgisi = risk_kapasitesi(toplam_kasa_risk, df, coin, yeni_agirlikli_ortalama, yeni_stop, _lev, eski_yon)
+            _risk_asildi = (nihai_risk > min(_risk_bilgisi["islem_limit"], _risk_bilgisi["kalan_toplam_risk"]) + 0.02
+                            or yeni_toplam_miktar > _risk_bilgisi["tavan"] + 0.005)
+        except Exception:
+            _risk_asildi = False
+        gereken_nakit = ek_tutar + giris_komisyonu(ek_tutar, _lev)
+        if round(gereken_nakit, 2) > round(mevcut_bakiye, 2):
+            return False, (f"Bakiye yetersiz! Güvenli ek tutar {ek_tutar:.2f} $ + giriş komisyonu "
+                           f"{giris_komisyonu(ek_tutar, _lev):.2f} $, mevcut boş bakiye {mevcut_bakiye:.2f} $.")
 
         basamak = 4 if yeni_agirlikli_ortalama < 10 else 2
         matris_rh_metin = f"{yeni_agirlikli_puan:.2f} ({rh_guncel_metin})"
@@ -1628,6 +1659,7 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         df.at[acik_islem_idx, "Islem_Miktari"] = round(yeni_toplam_miktar, 2)
         df.at[acik_islem_idx, "Stop"] = round(yeni_stop, basamak)
         df.at[acik_islem_idx, "Kar_Al"] = round(yeni_kar_al, basamak)
+        yeni_acilis_zamani_str = gercek_zaman_str if gercek_zaman_str else eski_zaman_str
         df.at[acik_islem_idx, "Acilis_Zamani"] = yeni_acilis_zamani_str
         df.at[acik_islem_idx, "Seviye_Zamani"] = suan_tr_str   # yeni stop/hedef seviyelerinin geçerli olduğu an
         df.at[acik_islem_idx, "Beklenen_Kar"] = round(beklenen_kar, 2)
@@ -1639,7 +1671,9 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             return False, "⚠️ Ekleme Google Sheets'e yazılamadı!"
         islem_no = int(df.at[acik_islem_idx, "Islem_ID"])
         kasa_islem_ekle_deftere("Komisyon", -giris_kom, f"Giriş Komisyonu: #{islem_no} {coin}")
-        return True, f"🔄 {coin} pozisyonuna ekleme yapıldı! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "")
+        yeni_acilis_zamani_str = gercek_zaman_str if gercek_zaman_str else eski_zaman_str
+        _risk_uyari = f" ⚠️ Seçtiğiniz tutarda tahmini stop riski {nihai_risk:.2f} $; risk sınırını aşıyor." if _risk_asildi else ""
+        return True, f"🔄 {coin} pozisyonuna ekleme yapıldı! İstenen ek teminatın tamamı: {ek_tutar:.2f} $. Giriş komisyonu: {giris_kom:.4f} $." + _risk_uyari + _koruma_uyari_metin
     else:
         min_esik_kontrol = aktif_min_puan_esigi_getir()
         if (matris_puan < min_esik_kontrol and not esik_atla) or "Nötr" in yon or "Beklemede" in yon:
@@ -1648,10 +1682,20 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         yeni_id = 1 if df.empty else int(pd.to_numeric(df["Islem_ID"], errors="coerce").max() or 0) + 1
         beklenen_kar, olasi_stop = beklenen_ve_olasi("Long" in yon, islem_miktari, giris_fiyat, kar_al, stop, _lev)
 
+        # Pozisyon büyüklüğünü kullanıcı belirler. Sistem yalnızca kullanılabilir
+        # nakit + giriş komisyonu sınırını uygular; risk limitine göre tutarı azaltmaz.
+        talep_edilen_tutar = float(islem_miktari)
+        islem_miktari = talep_edilen_tutar
+        _risk_asildi = False
         kap = risk_kapasitesi(toplam_kasa_risk, df, coin, giris_fiyat, stop, _lev, yon)
-        # Risk/teminat tavanı bilgilendirme amaçlı hesaplanır; emir bloke edilmez.
-        _risk_asildi = islem_miktari > kap["azami"] + 0.005 or islem_miktari > kap["tavan"] + 0.005
-
+        tahmini_risk = stop_riski(islem_miktari, giris_fiyat, stop, _lev)
+        _risk_asildi = (tahmini_risk > min(kap["islem_limit"], kap["kalan_toplam_risk"]) + 0.02
+                        or islem_miktari > kap["tavan"] + 0.005)
+        gereken_nakit = islem_miktari + giris_komisyonu(islem_miktari, _lev)
+        if round(gereken_nakit, 2) > round(mevcut_bakiye, 2):
+            return False, (f"Bakiye yetersiz! Girdiğiniz teminat {islem_miktari:.2f} $ + giriş komisyonu "
+                           f"{giris_komisyonu(islem_miktari, _lev):.2f} $, mevcut boş bakiye {mevcut_bakiye:.2f} $.")
+        beklenen_kar, olasi_stop = beklenen_ve_olasi("Long" in yon, islem_miktari, giris_fiyat, kar_al, stop, _lev)
         basamak = 4 if giris_fiyat < 10 else 2
         giris_kom = round(giris_komisyonu(islem_miktari, _lev), 4)
         matris_rh_metin = f"{matris_puan} ({risk_hedef_metin})"
@@ -1683,7 +1727,8 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         if not dataframe_guncelle_gsheets(df):
             return False, "⚠️ İşlem Google Sheets'e yazılamadı!"
         kasa_islem_ekle_deftere("Komisyon", -giris_kom, f"Giriş Komisyonu: #{yeni_id} {coin}")
-        return True, f"✅ {coin} emri {_lev:g}x kaldıraçla verildi! Giriş komisyonu: {giris_kom:.4f} $." + (" ⚠️ Risk sınırı bilinçli olarak aşıldı." if _risk_asildi else "")
+        _risk_uyari = f" ⚠️ Seçtiğiniz tutarda tahmini stop riski {tahmini_risk:.2f} $; risk sınırını aşıyor." if _risk_asildi else ""
+        return True, f"✅ {coin} emri {_lev:g}x kaldıraçla verildi! Seçtiğiniz teminatın tamamı: {islem_miktari:.2f} $. Giriş komisyonu: {giris_kom:.4f} $." + _risk_uyari + _koruma_uyari_metin
 
 def _islem_acik_mi(durum):
     return not bool(durum_kapali_maskesi(pd.Series([durum])).iloc[0])
@@ -2695,6 +2740,13 @@ if kilit_acik:
 
             # --- Yön seçimi (renkli Long / Short kutuları): her zaman serbest ---
             _yon_key = f"islem_yonu_{secilen_coin}"
+            _onceki_oneri_key = f"onceki_matris_onerisi_{secilen_coin}"
+            _onceki_oneri = st.session_state.get(_onceki_oneri_key)
+            # Matris önerisi LONG <-> SHORT değiştiyse işlem paneli de otomatik
+            # yeni yöne döner. Öneri değişmedikçe kullanıcının manuel seçimi korunur.
+            if _onceki_oneri is not None and _onceki_oneri != onerilen_yon:
+                st.session_state[_yon_key] = onerilen_yon
+            st.session_state[_onceki_oneri_key] = onerilen_yon
             st.session_state.setdefault(_yon_key, onerilen_yon)
             secilen_yon = st.session_state[_yon_key]
             yon_manuel_ters = (secilen_yon != onerilen_yon)
@@ -2765,14 +2817,11 @@ if kilit_acik:
                 _mevcut_miktar = 0.0
                 if acik_pozisyon_var:
                     _mevcut_miktar = float(_acik_satir["Islem_Miktari"].iloc[0])
-                risk_eklenebilir = max(0.0, min(_kap["azami"], _kap["tavan"]) - _mevcut_miktar)
-                risk_mesaji = (f"🧱 Teminat tavanı: {_kap['tavan']:,.2f} $ (pozisyon büyüklüğü ≤ kasanın {MAKS_POZISYON_ORANI:g} katı). "
-                               f"🛡️ Risk sınırı: bu coinde azami toplam teminat {_kap['azami']:,.2f} $ "
-                               f"(işlem başı risk %{ISLEM_BASINA_RISK_YUZDE:g} = {_kap['islem_limit']:,.2f} $, "
-                               f"toplam risk payından kalan {_kap['kalan_toplam_risk']:,.2f} $), "
-                               f"eklenebilir tutar {risk_eklenebilir:,.2f} $; komisyon: giriş %{KOMISYON_TAKER*100:g}, "
+                risk_eklenebilir = max(0.0, float(mevcut_bakiye))
+                risk_mesaji = (f"ℹ️ Tahmini stop riski seçilen teminata göre hesaplanır; sistem tutarınızı risk limitine göre küçültmez. "
+                               f"Tek işlem risk referansı {_kap['islem_limit']:,.2f} $, kalan toplam risk referansı {_kap['kalan_toplam_risk']:,.2f} $. "
+                               f"Tahmini risk, seçilen tutarla birlikte artabilir. Komisyon: giriş %{KOMISYON_TAKER*100:g}, "
                                f"hedef çıkışı %{KOMISYON_MAKER*100:g}, stop çıkışı %{KOMISYON_TAKER*100:g}.")
-                onerilen_tutar_hesap = round(min(onerilen_tutar_hesap, risk_eklenebilir), 2)
             except Exception as _e:
                 print(f"Risk kapasitesi hesaplanamadı: {_e}")
 
@@ -2785,12 +2834,11 @@ if kilit_acik:
                 st.markdown(f'<div class="risk-line">{risk_mesaji.replace("$", "&#36;")}</div>', unsafe_allow_html=True)
 
             hesaplanan_tutar = min(100.0, float(mevcut_bakiye)) if acik_pozisyon_var else float(onerilen_tutar_hesap)
-            guvenli_tutar = 0.0
-            max_tutar = float(mevcut_bakiye) if mevcut_bakiye > 0 else 99999.0
-            if acik_pozisyon_var and risk_eklenebilir is not None:
-                hesaplanan_tutar = min(hesaplanan_tutar, float(risk_eklenebilir))
-                guvenli_tutar = max(0.0, float(hesaplanan_tutar))
-                max_tutar = max(float(guvenli_tutar), float(mevcut_bakiye)) if mevcut_bakiye > 0 else 99999.0
+            guvenli_tutar = max(0.0, min(float(hesaplanan_tutar), float(mevcut_bakiye)))
+            # Kullanıcı tutarı kendisi belirler; üst sınır yalnızca boş bakiyedir.
+            _form_lev = max(1.0, float(islem_kaldiraci))
+            max_tutar = (max(0.0, float(mevcut_bakiye)) / (1.0 + _form_lev * KOMISYON_TAKER)) if mevcut_bakiye > 0 else 99999.0
+            max_tutar = max(float(guvenli_tutar), max_tutar)
 
             try:
                 _form_kap = st.container(key="islem_form_kap")
@@ -2806,11 +2854,8 @@ if kilit_acik:
                         step=10.0,
                         key="manuel_girilen_tutar_input",
                     )
-                    risk_asimi_onay = st.checkbox(
-                        "⚠️ Risk sınırını aşarak ekle (bilinçli onay)" if acik_pozisyon_var else "⚠️ Risk sınırını aşarak işlem aç (bilinçli onay)",
-                        key=f"risk_asimi_{st.session_state.get('risk_asimi_sayac', 0)}",
-                        help="İşaretlersen bu emir için işlem başı ve toplam risk sınırı uygulanmaz; yalnızca bakiye kontrolü sürer. Her emirden sonra kutu sıfırlanır.",
-                    )
+                    risk_asimi_onay = False
+                    st.caption("İşlem teminatını siz belirlersiniz. Sistem risk tutarını gösterir ancak risk oranına göre teminatınızı otomatik küçültmez. Yalnızca kullanılabilir bakiye ve komisyon sınırı uygulanır.")
                     _fb1, _fb2 = st.columns(2, gap="small")
                     with _fb1:
                         submit_islem = _form_butonu("🔄 Ekleme Yap" if acik_pozisyon_var else "🚀 İşlemi Başlat")

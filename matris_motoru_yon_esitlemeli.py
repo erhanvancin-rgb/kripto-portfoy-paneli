@@ -2,11 +2,11 @@
 Matris puanlama motoru: panel (panel_v2.py) ve GitHub motoru (check_engine.py) AYNI hesabı kullanır.
 
 Süre      | Ağırlık | Mum aralığı | Puanlanan mum sayısı
-8 Saat    |   7%    | 15 dakika   | 32
-4 Saat    |  18%    |  5 dakika   | 48
-2 Saat    |  30%    |  5 dakika   | 24
-1 Saat    |  20%    |  5 dakika   | 12
-30 Dakika |  25%    |  3 dakika   | 10
+8 Saat    |  10%    | 15 dakika   | 32
+4 Saat    |  15%    |  5 dakika   | 48
+2 Saat    |  20%    |  5 dakika   | 24
+1 Saat    |  25%    |  5 dakika   | 12
+30 Dakika |  30%    |  3 dakika   | 10
 
 LONG ve SHORT puanları BAĞIMSIZDIR: her yön yalnızca kendi lehine olan kanıtla puanlanır, aleyhine olan kanıt
 ayrı bir ceza katsayısıyla düşülür (L + S = 100 olmak zorunda değildir). Belirsiz piyasada iki yön de ~50 kalır.
@@ -38,13 +38,14 @@ import pandas as pd
 
 # ------------------------------------------------------------------ AYARLAR (YENİ İNTRADAY SWING KURGUSU)
 DILIMLER = [
-    # Kullanıcının belirlediği ağırlıklar (7 / 18 / 30 / 20 / 25): toplam %100.
-    # 2 saat ana trend, 1 saat işlem yönü, 30 dakika düzeltme/dönüş teyidi (artık daha etkili).
-    ("8 Saat", "15m", 32, 7.0),
-    ("4 Saat", "5m", 48, 18.0),
-    ("2 Saat", "5m", 24, 30.0),
-    ("1 Saat", "5m", 12, 20.0),
-    ("30 Dakika", "3m", 10, 25.0),
+    # Kullanıcının belirlediği ağırlıklar (10 / 15 / 20 / 25 / 30): toplam %100.
+    # Kısa pencereler (30dk + 1s = %55) işlem ufkunu yansıtır; 2s/4s/8s (%45) büyük resmi ve freni sağlar.
+    # Kısa pencerelerin gürültüsü yön histerezisi (yon_sec) ile sönümlenir.
+    ("8 Saat", "15m", 32, 10.0),
+    ("4 Saat", "5m", 48, 15.0),
+    ("2 Saat", "5m", 24, 20.0),
+    ("1 Saat", "5m", 12, 25.0),
+    ("30 Dakika", "3m", 10, 30.0),
 ]
 # EMA50'nin ~%98 oturması için puanlanan mumların öncesine eklenen geçmiş mum sayısı (EMA/RSI/ATR için)
 ISITMA_MUM = 100
@@ -61,7 +62,7 @@ TOP5_ARZ = {
 # ANA YÖN: net hareketin yönünü belirleyen kanıtlar (gövde baskınlığı + trend verimliliği)
 ANA_AGIRLIK = {"govde": 0.6, "trend": 0.4}
 # TEYİTÇİLER: Vur-kaç mantığına göre momentum odaklı esnetilmiş ağırlıklar
-TEYITCI_AGIRLIK = {"ema": 0.40, "rsi": 0.40, "fib": 0.10, "mik": 0.10}
+TEYITCI_AGIRLIK = {"ema": 0.32, "rsi": 0.32, "oncu": 0.16, "fib": 0.10, "mik": 0.10}
 
 TEYIT_K = 1.2                 # teyit çarpanı = 1 + K x (teyitçilerin ana yönle uyumu, -1..+1)
 TEYIT_MIN, TEYIT_MAX = 0.35, 1.5
@@ -91,8 +92,15 @@ CELISKI_CEZA = 0.80
 SINIF_MIN_VERIMLILIK = 0.10   # bundan düşük verimlilikte pencerede ana trend yok sayılır (sınıflama yapılmaz)
 DONUS_PAY = 0.35              # gerçek dönüşte gövde kanıtına karışan dönüş payı
 DUZELTME_YUMUSATMA = 0.50     # düzeltmede ana trende ters kanıtların en çok bu oranda yumuşatılması
+# TREND YÖNÜ TESPİTİ: düzeltme / dönüş kararını SON 1 SAAT ve SON 30 DAKİKANIN EMA + RSI kontrolleri verir
+KISA_ETIKETLER = ("1 Saat", "30 Dakika")      # karar pencereleri
+KISA_AGIRLIK = {"1 Saat": 0.45, "30 Dakika": 0.55}
+TREND_ESIK = 0.10             # ana trendin (uzun pencereler) var sayılması için asgari güç
+KARSI_ESIK = 0.20             # bir EMA/RSI kontrolünün "ters yönde" sayılması için asgari güç
+DONUS_DERINLIK = 0.382        # gerçek dönüş için ana bacağın geri çekilme alt sınırı
 # Hızlı EMA / RSI tepkisi
 RSI_IVME_OLCEK_HIZLI = 8.0    # eskiden 12: RSI ivmesi daha çabuk doyar
+ERKEN_ESIK = 0.40             # öncü (erken dönüş) sinyalinin yön tahminine girmesi için asgari net güç (-1..1)
 EMA_KESISIM_MUM = 3           # EMA7/EMA14 kesişimi son kaç mumda "taze" sayılır
 
 
@@ -160,9 +168,58 @@ def _parcali(x, noktalar):
     return float(np.interp(x, xs, ys))
 
 
+# ------------------------------------------------------------------ ÖNCÜ (ERKEN DÖNÜŞ) SİNYALİ
+def _oncu_sinyal(tam, e7, e14, rsi_ser, atr):
+    """Henüz fiyata/EMA dizilimine tam yansımamış yön değişimini yakalar. Her yön için 5 kontrol (0..5):
+      1) RSI son 3 mumda o yöne ivmeli       2) fiyat/RSI uyumsuzluğu (diverjans) veya RSI'da yükselen dip / alçalan tepe
+      3) EMA7 eğimi o yöne döndü             4) EMA7-EMA14 aralığı daralıyor (kesişim yaklaşıyor veya yeni oldu)
+      5) fiyat EMA7'yi geri aldı + yükselen dip (SHORT için alçalan tepe)
+    Dönüş: (skor -1..+1 = (long_say - short_say)/5, long_say, short_say)."""
+    try:
+        r = rsi_ser.dropna()
+        if len(r) < 10 or len(tam) < 12 or atr <= 0:
+            return 0.0, 0, 0
+        cl = tam["Close"].astype(float).to_numpy(); lo = tam["Low"].astype(float).to_numpy(); hi = tam["High"].astype(float).to_numpy()
+        a7, a14 = e7.to_numpy(), e14.to_numpy()
+        rn, r3 = float(r.iloc[-1]), float(r.iloc[-4])
+        farklar = np.diff(r.tail(4).to_numpy())
+        # diverjans / RSI dip-tepe: son ~24 mum iki yarıya bölünür
+        M = min(24, len(tam)); yari = M // 2
+        rs_al = rsi_ser.reindex(tam.index).to_numpy()[-M:]
+        def _div(d):
+            seg_p = (lo if d > 0 else hi)[-M:]
+            p1, p2 = seg_p[:yari], seg_p[yari:]
+            if len(p1) < 3 or len(p2) < 3 or np.isnan(rs_al).all():
+                return False
+            i1 = int(np.argmin(p1) if d > 0 else np.argmax(p1)); i2 = int(np.argmin(p2) if d > 0 else np.argmax(p2))
+            r1, r2 = rs_al[i1], rs_al[yari + i2]
+            if np.isnan(r1) or np.isnan(r2):
+                return False
+            fiyat_ters = (p2[i2] < p1[i1]) if d > 0 else (p2[i2] > p1[i1])      # fiyat daha düşük dip / daha yüksek tepe
+            fiyat_esit = abs(p2[i2] - p1[i1]) <= 0.5 * atr                       # veya yatay
+            rsi_iyi = (r2 > r1 + 1.0) if d > 0 else (r2 < r1 - 1.0)              # RSI'da yükselen dip / alçalan tepe
+            return bool(rsi_iyi and (fiyat_ters or fiyat_esit))
+        gap_now, gap_old = float(a7[-1] - a14[-1]), float(a7[-4] - a14[-4])
+        def say(d):
+            n = 0
+            n += int(d * (rn - r3) >= 3.0 and int((d * farklar > 0).sum()) >= 2)
+            n += int(_div(d))
+            n += int(d * (a7[-1] - a7[-3]) / atr >= 0.05)
+            n += int(d * (gap_now - gap_old) > 0 and (d * gap_now >= 0 or abs(gap_now) <= 0.75 * abs(gap_old)))
+            if d > 0:
+                n += int(cl[-1] > a7[-1] and lo[-3:].min() > lo[-9:-3].min())
+            else:
+                n += int(cl[-1] < a7[-1] and hi[-3:].max() < hi[-9:-3].max())
+            return n
+        nl, ns = say(+1), say(-1)
+        return float((nl - ns) / 5.0), int(nl), int(ns)
+    except Exception:
+        return 0.0, 0, 0
+
+
 # ------------------------------------------------------------------ PENCERE ANALİZİ
 def pencere_analiz(df, n_skor=None):
-    nötr = {"govde": 0.0, "ema": 0.0, "rsi": 0.0, "fib": 0.0, "mik": 0.0, "trend": 0.0}
+    nötr = {"govde": 0.0, "ema": 0.0, "rsi": 0.0, "fib": 0.0, "mik": 0.0, "trend": 0.0, "oncu": 0.0}
     gerekli = ("Open", "High", "Low", "Close")
     if df is None or len(df) < 10 or any(c not in df.columns for c in gerekli):
         return {"s": nötr.copy(), "y_adet": 0, "k_adet": 0,
@@ -249,6 +306,8 @@ def pencere_analiz(df, n_skor=None):
     verimlilik = (abs(net_hareket) / yol) if yol > 0 else 0.0
     s_trend = float(np.sign(net_hareket)) * min(1.0, verimlilik / VERIMLILIK_TAM)
 
+    s_oncu, oncu_l, oncu_s = _oncu_sinyal(tam, e7, e14, rsi, atr)
+
     # DÜZELTME / GERÇEK DÖNÜŞ AYRIMI
     # Ana trend = pencerenin net hareketi (verimlilik yeterliyse). Son bacak ana trende TERS ise 5 teyit sayılır:
     #   1) EMA7/EMA14 dizilimi ters yöne döndü   2) EMA14 eğimi ters yönde   3) fiyat EMA21'in ters tarafında
@@ -279,6 +338,7 @@ def pencere_analiz(df, n_skor=None):
             else:
                 sinif, sinif_yon = "duzeltme", ana_yon
                 sinif_guc = sertlik * (1.0 - teyit_say / 5.0)
+    s_ham = {"govde": s_govde, "ema": s_ema, "rsi": s_rsi, "fib": s_fib, "mik": s_mik, "trend": s_trend, "oncu": s_oncu}
     if sinif == "donus":
         v = sinif_yon * sinif_guc
         s_govde = _kenet((1.0 - DONUS_PAY) * s_govde + DONUS_PAY * v)
@@ -291,19 +351,20 @@ def pencere_analiz(df, n_skor=None):
         if s_ema * ana_yon < 0: s_ema *= yumus
         if s_rsi * ana_yon < 0: s_rsi *= yumus
     return {
-        "s": {"govde": s_govde, "ema": s_ema, "rsi": s_rsi, "fib": s_fib, "mik": s_mik, "trend": s_trend},
+        "s": {"govde": s_govde, "ema": s_ema, "rsi": s_rsi, "fib": s_fib, "mik": s_mik, "trend": s_trend, "oncu": s_oncu},
+        "s_ham": s_ham,
         "y_adet": int((govde > 0).sum()), "k_adet": int((govde < 0).sum()),
         "detay": {"rsi": rsi_now, "atr": atr, "geri_cekilme": geri_cekilme, "bacak": bacak,
                   "ema7": ema7, "ema14": ema14, "ema21": ema21, "verimlilik": verimlilik,
                   "hareket_sinifi": sinif, "sinif_yon": sinif_yon, "sinif_guc": round(sinif_guc, 3),
-                  "donus_teyit": teyit_say, "ema_kesisim": s_kesisim,
+                  "donus_teyit": teyit_say, "oncu_long": oncu_l, "oncu_short": oncu_s, "ema_kesisim": s_kesisim,
                   "veri_gecerli": True, "veri_nedeni": None,
                   "mum_sayisi": len(tam), "skorlanan_mum": len(d)},
     }
 
 
-YEDEK_AGIRLIK = {"ema": 0.45, "rsi": 0.30, "fib": 0.15, "mik": 0.10}
-GUCLU_TEYIT_AGIRLIK = {"ema": 0.45, "rsi": 0.30, "fib": 0.20, "mik": 0.05}
+YEDEK_AGIRLIK = {"ema": 0.38, "rsi": 0.27, "oncu": 0.15, "fib": 0.12, "mik": 0.08}
+GUCLU_TEYIT_AGIRLIK = {"ema": 0.40, "rsi": 0.27, "oncu": 0.10, "fib": 0.18, "mik": 0.05}
 
 
 def _yon_pay(analiz, d, teyit_agirlik):
@@ -343,6 +404,103 @@ def pencere_pay(analiz, guclu_trend=False):
     return pl, ul, sum(ANA_AGIRLIK[k] * s[k] for k in ANA_AGIRLIK)
 
 
+# ------------------------------------------------------------------ TREND YÖNÜ TESPİTİ (1 SAAT + 30 DAKİKA EMA/RSI)
+def trend_yonu_tespit(analizler):
+    """analizler: [(etiket, ağırlık, analiz)]. Ana trend uzun pencerelerden (8s/4s/2s) bulunur;
+    düzeltme mi gerçek dönüş mü kararı yalnızca SON 1 SAAT ve SON 30 DAKİKANIN EMA + RSI kontrolleriyle verilir.
+    Dönüş: (yeni_analizler, bilgi). 1s/30dk verisi yoksa pencere bazlı eski sınıflama aynen kalır."""
+    by = {e: (w, a) for e, w, a in analizler}
+    bilgi = {"sinif": "devam", "ana_yon": 0, "kisa_skor": 0.0, "teyit": 0, "guc": 0.0, "kullanildi": False}
+    if not all(k in by for k in KISA_ETIKETLER):
+        return analizler, bilgi
+    ham = lambda a: a.get("s_ham", a["s"])
+    uzun = [(w, a) for e, w, a in analizler if e not in KISA_ETIKETLER]
+    uw = sum(w for w, _ in uzun)
+    if uw <= 0:
+        return analizler, bilgi
+    ana_skor = sum(w * (ANA_AGIRLIK["govde"] * ham(a)["govde"] + ANA_AGIRLIK["trend"] * ham(a)["trend"]) for w, a in uzun) / uw
+    ana_yon = int(np.sign(ana_skor)) if abs(ana_skor) >= TREND_ESIK else 0
+    e_ema = {e: ham(by[e][1])["ema"] for e in KISA_ETIKETLER}
+    e_rsi = {e: ham(by[e][1])["rsi"] for e in KISA_ETIKETLER}
+    kisa_skor = sum(KISA_AGIRLIK[e] * (0.5 * e_ema[e] + 0.5 * e_rsi[e]) for e in KISA_ETIKETLER)
+    bilgi.update({"ana_yon": ana_yon, "ana_skor": round(ana_skor, 3), "kisa_skor": round(kisa_skor, 3), "kullanildi": True})
+    oncu = {e: ham(by[e][1]).get("oncu", 0.0) for e in KISA_ETIKETLER}
+    oncu_komb = sum(KISA_AGIRLIK[e] * oncu[e] for e in KISA_ETIKETLER)
+    bilgi["oncu_skor"] = round(oncu_komb, 3)
+    if ana_yon == 0:
+        return analizler, bilgi
+    karsi = -ana_yon
+    sinif, guc, teyit, derinlik = None, 0.0, 0, 0.0
+    if kisa_skor * ana_yon < -0.10:
+        teyit = sum(1 for e in KISA_ETIKETLER for v in (e_ema[e], e_rsi[e]) if karsi * v >= KARSI_ESIK)   # 0..4
+        # Ana bacağın geri çekilme derinliği (4s, yoksa 2s penceresinden): sığ geri çekilme dönüş değil, düzeltmedir.
+        for et in ("4 Saat", "2 Saat"):
+            if et in by:
+                d_ = by[et][1].get("detay", {})
+                if d_.get("geri_cekilme") is not None and d_.get("bacak") == ana_yon:
+                    derinlik = float(d_["geri_cekilme"]); break
+        if (teyit == 4 and derinlik >= DONUS_DERINLIK) or (teyit == 3 and abs(kisa_skor) >= 0.5 and derinlik >= 0.618):
+            sinif, guc = "donus", min(1.0, abs(kisa_skor) * 1.5)
+        else:
+            sinif, guc = "duzeltme", min(1.0, abs(kisa_skor) * 2.0) * (1.0 - 0.5 * teyit / 4.0)
+    # ERKEN DÖNÜŞ (yön tahmini): fiyat/EMA henüz ana trendi gösterse bile 1s ve 30dk öncü sinyalleri
+    # (RSI ivmesi/diverjans, EMA7 dönüşü, EMA7-EMA14 yakınsaması, EMA7'yi geri alma) ters yönde birleşiyorsa
+    # yeni yön kısmi ağırlıkla öne alınır. Gerçek dönüş (donus) zaten daha güçlü olduğundan onu ezmez.
+    if sinif != "donus" and karsi * oncu_komb >= ERKEN_ESIK and all(karsi * oncu[e] >= 0.2 for e in KISA_ETIKETLER):
+        # Sığ geri çekilmeli düzeltme olarak işaretlenmişse (derinlik < %38,2) tahmin ağırlığı düşürülür.
+        guc = min(0.7, abs(oncu_komb) * 1.2) * (0.6 if sinif == "duzeltme" else 1.0)
+        sinif = "erken_donus"
+    if sinif is None:
+        return analizler, bilgi          # ana trend yok ya da son 1s/30dk ana trendle uyumlu: devam
+    bilgi.update({"sinif": sinif, "teyit": teyit, "guc": round(guc, 3), "derinlik": round(derinlik, 3), "yon": karsi if sinif in ("donus", "erken_donus") else ana_yon})
+    yeni = []
+    for e, w, a in analizler:
+        r = dict(ham(a))
+        if sinif == "donus":
+            v = karsi * guc
+            r["govde"] = _kenet((1.0 - DONUS_PAY) * r["govde"] + DONUS_PAY * v)
+            r["rsi"] = _kenet(0.70 * r["rsi"] + 0.30 * v)
+            r["ema"] = _kenet(0.75 * r["ema"] + 0.25 * v)
+            r["trend"] = r["trend"] * (1.0 - 0.6 * guc)
+        elif sinif == "erken_donus":
+            v = karsi * guc
+            r["govde"] = _kenet((1.0 - 0.6 * DONUS_PAY) * r["govde"] + 0.6 * DONUS_PAY * v)
+            r["rsi"] = _kenet(0.80 * r["rsi"] + 0.20 * v)
+            r["ema"] = _kenet(0.85 * r["ema"] + 0.15 * v)
+            r["trend"] = r["trend"] * (1.0 - 0.4 * guc)
+        else:
+            yumus = 1.0 - DUZELTME_YUMUSATMA * guc
+            for k_ in ("govde", "ema", "rsi"):
+                if r[k_] * ana_yon < 0:
+                    r[k_] *= yumus
+        a2 = dict(a); a2["s"] = r
+        d2 = dict(a.get("detay", {})); d2["hareket_sinifi"] = sinif; d2["sinif_kaynagi"] = "1s+30dk EMA/RSI"
+        a2["detay"] = d2
+        yeni.append((e, w, a2))
+    return yeni, bilgi
+
+
+# ------------------------------------------------------------------ YÖN SEÇİMİ (HİSTEREZİS)
+# Kısa pencerelere verilen yüksek ağırlık puanı hızlandırır ama yönün tek mumla gidip gelmesine yol açabilir.
+# Mevcut yön, karşı yönün puanı onu en az YON_HISTEREZIS puan geçmedikçe korunur.
+YON_HISTEREZIS = 3.5
+_SON_YON = {}   # {anahtar: "Long"/"Short"}; süreç yeniden başlayınca sıfırlanır (ilk çağrıda düz karşılaştırma)
+
+def yon_sec(anahtar, nihai_long, nihai_short, histerezis=None):
+    """(yön, puan) döndürür. anahtar: coin sembolü gibi kalıcı bir ad; None ise histerezis uygulanmaz."""
+    h = YON_HISTEREZIS if histerezis is None else float(histerezis)
+    ham = "Long" if nihai_long >= nihai_short else "Short"
+    onceki = _SON_YON.get(anahtar) if anahtar is not None else None
+    if onceki in ("Long", "Short") and onceki != ham:
+        fark = (nihai_long - nihai_short) if ham == "Long" else (nihai_short - nihai_long)
+        yon = ham if fark >= h else onceki
+    else:
+        yon = ham
+    if anahtar is not None:
+        _SON_YON[anahtar] = yon
+    return yon, round(float(nihai_long if yon == "Long" else nihai_short), 2)
+
+
 # ------------------------------------------------------------------ MATRİS
 def matris_hesapla(pencereler):
     """Verisi geçerli pencereleri ağırlıkları yeniden ölçekleyerek hesaplar; eksik veri nötr oy sayılmaz."""
@@ -365,6 +523,7 @@ def matris_hesapla(pencereler):
             "gecersiz_pencere": len(analizler)}
 
     analizler = [(e, w / toplam_agirlik, a) for e, w, a in gecerli]
+    analizler, trend_bilgi = trend_yonu_tespit(analizler)
     def birlestir(guclu_trend):
         ara = []
         for etiket, w, a in analizler:
@@ -400,6 +559,7 @@ def matris_hesapla(pencereler):
     sonuc["guclu_trend_modu"] = bool(guclu_trend)
     sonuc["teyit_modu"] = "EMA7/14/21 + RSI + Fibonacci ağırlıklı" if guclu_trend else "Standart"
     sonuc["bagimsiz_puanlama"] = True
+    sonuc["trend_tespit"] = trend_bilgi
     sonuc["veri_durumu"] = "tam" if len(gecerli) == len(pencereler) else "kismi"
     sonuc["gecerli_pencere"] = len(gecerli)
     sonuc["gecersiz_pencere"] = len(pencereler) - len(gecerli)
@@ -653,10 +813,7 @@ def volatilite_stop_hedef(df, yon, giris, puan, atr_katsayi=1.6):
             if alan > 0:
                 hedef = max(hedef, giris*(1-max(0.0, alan*0.90)/100.0))
     hedef_mesafe = abs(hedef-giris)/giris*100.0
-    # Risk/getiri oranı yetersizse stopu genişletme; bu girişte işlem açma.
-    if hedef_mesafe <= 0 or yuzde_stop > hedef_mesafe*0.75:
-        return (None, None, float(atr), float(yuzde_stop),
-                f"Bu girişte teknik risk/getiri uygun değil (stop %{yuzde_stop:.3f}, hedef %{hedef_mesafe:.3f}). Daha iyi giriş veya yeni yön teyidi beklenmeli.")
+    # Risk/getiri yetersiz diye giriş REDDEDİLMEZ: stop/hedef puan tablosuna göre verilir, işlemi engelleyen mesaj yok.
     return float(stop), float(hedef), float(atr), float(yuzde_stop), ""
 
 

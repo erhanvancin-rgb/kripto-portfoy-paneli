@@ -1239,6 +1239,14 @@ def google_sheets_baglan(sayfa_adi):
         _SON_SHEETS_HATASI["mesaj"] = _hata_ozeti(e)
         return None
 
+# İşlem boyunca uç takibi (1 dakikalık mumlarla): en yüksek / en düşük fiyat ve zamanları, brüt PnL uçları,
+# stop/hedefe ne kadar yaklaşıldığı. PnL değerleri komisyon hariç, fiyat hareketi * pozisyon * kaldıraçtır.
+UC_TAKIP_KOLONLARI = [
+    "En_Yuksek_Fiyat", "En_Yuksek_Zaman", "En_Dusuk_Fiyat", "En_Dusuk_Zaman",
+    "En_Iyi_PnL", "En_Kotu_PnL", "Stop_Yakinlik_Pct", "Hedef_Yakinlik_Pct", "Takip_Son_Ms",
+]
+UC_SAYISAL = ["En_Yuksek_Fiyat", "En_Dusuk_Fiyat", "En_Iyi_PnL", "En_Kotu_PnL", "Stop_Yakinlik_Pct", "Hedef_Yakinlik_Pct", "Takip_Son_Ms"]
+
 @st.cache_data(ttl=15)
 def islem_gecmisi_getir(sheet_guncelle=True):
     beklenen_kolonlar = [
@@ -1247,7 +1255,7 @@ def islem_gecmisi_getir(sheet_guncelle=True):
         "Matris_Puan_RH", "Olasi_Stop", "Durum", "Net_Kar_Zarar",
         "Guncel_Kasa", "Kapanis_Zamani", "Kapanis_Fiyati", "Kaldirac", "Seviye_Zamani",
         "MAE_Yuzde", "MFE_Yuzde"
-    ]
+    ] + UC_TAKIP_KOLONLARI
     sheet = google_sheets_baglan("KriptoPortfoyVeritabani")
     if sheet is None:
         return pd.DataFrame(columns=beklenen_kolonlar)
@@ -1286,7 +1294,7 @@ def islem_gecmisi_getir(sheet_guncelle=True):
     sayisal_kolonlar = [
         "Giris_Fiyat", "Islem_Miktari", "Stop", "Kar_Al", "Beklenen_Kar",
         "Olasi_Stop", "Net_Kar_Zarar", "Guncel_Kasa", "Kapanis_Fiyati", "Kaldirac", "MAE_Yuzde", "MFE_Yuzde"
-    ]
+    ] + UC_SAYISAL
     def _sheet_sayi_oku(deger):
         metin = str(deger).strip().replace(" ", "").replace("$", "")
         if metin.lower() in ("", "nan", "none"):
@@ -1305,7 +1313,7 @@ def islem_gecmisi_getir(sheet_guncelle=True):
 
     for col in sayisal_kolonlar:
         if col in df.columns:
-            if col in ("MAE_Yuzde", "MFE_Yuzde"):
+            if col in ("MAE_Yuzde", "MFE_Yuzde") or col in UC_SAYISAL:
                 # Boş değer NaN kalmalı; 0 ile doldurulursa MAE/MFE motoru hesaplandı sanır.
                 df[col] = df[col].apply(_sheet_sayi_oku).astype(float)
             else:
@@ -1330,12 +1338,17 @@ def dataframe_guncelle_gsheets(df):
             eski_satir_sayisi = len(sheet.get_all_values())
             
             try:
+                if sheet.col_count < len(df.columns):      # yeni takip sütunları için ızgara genişletilir
+                    sheet.add_cols(len(df.columns) - sheet.col_count)
+            except Exception as e_:
+                print(f"Sheets sütun genişletme uyarısı: {e_}")
+            try:
                 sheet.update(values=veri_listesi, range_name="A1")
             except TypeError:
                 sheet.update(veri_listesi)
                 
             if eski_satir_sayisi > len(veri_listesi):
-                sheet.batch_clear([f"A{len(veri_listesi) + 1}:Z{eski_satir_sayisi}"])
+                sheet.batch_clear([f"A{len(veri_listesi) + 1}:AZ{eski_satir_sayisi}"])
             basarili = True
         except Exception as e:
             st.error(f"GSheets Yazma Hatası: {e}")
@@ -1739,8 +1752,9 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
             "Kapanis_Fiyati": 0.0,
             "Kaldirac": int(_lev) if float(_lev).is_integer() else float(_lev),
             "Seviye_Zamani": suan_tr.strftime("%d.%m.%Y %H:%M"),
-            "MAE_Yuzde": "",   # kapanıştan sonra 1 dakikalık mumlardan hesaplanır
+            "MAE_Yuzde": "",   # açık işlemde 1 dakikalık mumlarla sürekli izlenir (uc_takip)
             "MFE_Yuzde": "",
+            **{k_: "" for k_ in UC_TAKIP_KOLONLARI},
         }])
         df = pd.concat([df, yeni_kayit], ignore_index=True).drop_duplicates(subset=["Islem_ID"], keep="last")
         if not dataframe_guncelle_gsheets(df):
@@ -1748,6 +1762,138 @@ def yeni_islem_ekle(coin, yon, giris_fiyat, islem_miktari, stop, kar_al, zaman_d
         kasa_islem_ekle_deftere("Komisyon", -giris_kom, f"Giriş Komisyonu: #{yeni_id} {coin}")
         _risk_uyari = f" ⚠️ Seçtiğiniz tutarda tahmini stop riski {tahmini_risk:.2f} $; risk sınırını aşıyor." if _risk_asildi else ""
         return True, f"✅ {coin} emri {_lev:g}x kaldıraçla verildi! Seçtiğiniz teminatın tamamı: {islem_miktari:.2f} $. Giriş komisyonu: {giris_kom:.4f} $." + _risk_uyari + _koruma_uyari_metin
+
+# ----------------------------------------------------------------- İŞLEM BOYUNCA UÇ TAKİBİ
+UC_YAZIM_ARALIK_SN = 180          # değişen uçlar Sheets'e en sık bu aralıkla yazılır (kapanışta her zaman yazılır)
+_UC_YAZIM = {"t": 0.0}
+_UC_KILIT = threading.Lock()
+_UC_DENENDI = set()               # geçmiş doldurmada bu süreçte denenmiş işlem ID'leri (tekrar tekrar istek atılmasın)
+
+def _tr_str_ms(metin):
+    t_ = str(metin).strip()
+    for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y %H:%M:%S"):
+        try:
+            return int(TR_TZ.localize(datetime.strptime(t_, fmt)).timestamp() * 1000)
+        except Exception:
+            continue
+    return None
+
+def _ms_tr_str(ms):
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000.0, TR_TZ).strftime("%d.%m.%Y %H:%M")
+    except Exception:
+        return ""
+
+def _dk_mumlar_aralik(coin, bas_ms, bit_ms=None, azami_sayfa=6):
+    """bas_ms'den (hariç) bit_ms'ye (dahil, yoksa şimdiye) kadar 1 dakikalık mumlar; 1000'lik sayfalarla (azami ~4 gün)."""
+    sym = coin.replace("/", "")
+    tum, bas = [], int(bas_ms) + 1
+    for _ in range(azami_sayfa):
+        son_ek = f"&endTime={int(bit_ms) + 59999}" if bit_ms else ""
+        veri = _binance_get_json([
+            f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval=1m&startTime={bas}&limit=1000{son_ek}",
+            f"https://api.binance.com/api/v3/klines?symbol={sym}&interval=1m&startTime={bas}&limit=1000{son_ek}",
+        ], 6)
+        if not veri:
+            break
+        tum.extend(veri)
+        if len(veri) < 1000:
+            break
+        bas = int(veri[-1][0]) + 1
+    if not tum:
+        return pd.DataFrame()
+    try:
+        d_ = pd.DataFrame(tum, columns=["timestamp", "Open", "High", "Low", "Close", "Volume", "Close_Time", "QAV", "Num_Trades", "Taker_BBAV", "Taker_BQAV", "Ignore"])
+        for c_ in ("High", "Low", "Close"):
+            d_[c_] = d_[c_].astype(float)
+        d_["timestamp"] = d_["timestamp"].astype("int64")
+        return d_[["timestamp", "High", "Low", "Close"]].drop_duplicates("timestamp")
+    except Exception:
+        return pd.DataFrame()
+
+def _uc_sayi(v):
+    try:
+        x = float(v)
+        return None if (x != x) else x
+    except Exception:
+        return None
+
+def _uc_baslangic_ms(row):
+    """Takibin kaldığı yer (Takip_Son_Ms); yoksa açılış dakikası."""
+    son = _uc_sayi(row.get("Takip_Son_Ms"))
+    if son:
+        return int(son)
+    return _tr_str_ms(row.get("Acilis_Zamani", ""))
+
+def _uc_hesapla_satir(row, mumlar=None, bit_ms=None):
+    """Bir işlemin uç verisini önceki kayıttan devam ederek günceller. Dönüş: uc_takip sözlüğü ya da None."""
+    try:
+        giris = float(row["Giris_Fiyat"])
+        bas = _uc_baslangic_ms(row)
+        if bas is None or giris <= 0:
+            return None
+        if mumlar is None:
+            mumlar = _dk_mumlar_aralik(row["Coin"], bas, bit_ms)
+        onceki = {"ust": _uc_sayi(row.get("En_Yuksek_Fiyat")), "alt": _uc_sayi(row.get("En_Dusuk_Fiyat")),
+                  "ust_ms": _tr_str_ms(row.get("En_Yuksek_Zaman", "")), "alt_ms": _tr_str_ms(row.get("En_Dusuk_Zaman", ""))}
+        return matris_motoru.uc_takip(mumlar, "Long" in str(row["Yon"]), giris, onceki, baslangic_ms=bas,
+                                      bitis_ms=bit_ms, simdi_ms=None if bit_ms else int(time.time() * 1000))
+    except Exception as e:
+        print(f"Uç takip hatası: {e}")
+        return None
+
+def _uc_yaz_satir(df, i, sonuc):
+    """uc_takip sonucunu df satırına yazar; MAE/MFE, PnL uçları ve stop/hedefe yakınlık dahil."""
+    if not sonuc:
+        return False
+    try:
+        row = df.loc[i]
+        giris, miktar, lev = float(row["Giris_Fiyat"]), float(row["Islem_Miktari"]), satir_kaldiraci(row)
+        mae, mfe = float(sonuc["mae"]), float(sonuc["mfe"])
+        stop_m = abs(giris - float(row["Stop"])) / giris * 100.0
+        hedef_m = abs(float(row["Kar_Al"]) - giris) / giris * 100.0
+        df.at[i, "En_Yuksek_Fiyat"] = round(float(sonuc["ust"]), 6)
+        df.at[i, "En_Yuksek_Zaman"] = _ms_tr_str(sonuc["ust_ms"])
+        df.at[i, "En_Dusuk_Fiyat"] = round(float(sonuc["alt"]), 6)
+        df.at[i, "En_Dusuk_Zaman"] = _ms_tr_str(sonuc["alt_ms"])
+        df.at[i, "MAE_Yuzde"] = round(mae, 4)
+        df.at[i, "MFE_Yuzde"] = round(mfe, 4)
+        df.at[i, "En_Iyi_PnL"] = round(miktar * lev * mfe / 100.0, 2)
+        df.at[i, "En_Kotu_PnL"] = round(-miktar * lev * mae / 100.0, 2)
+        df.at[i, "Stop_Yakinlik_Pct"] = round(mae / stop_m * 100.0, 1) if stop_m > 0 else ""
+        df.at[i, "Hedef_Yakinlik_Pct"] = round(mfe / hedef_m * 100.0, 1) if hedef_m > 0 else ""
+        df.at[i, "Takip_Son_Ms"] = int(sonuc["son_ms"]) if sonuc.get("son_ms") else ""
+        return True
+    except Exception as e:
+        print(f"Uç yazma hatası: {e}")
+        return False
+
+def gecmis_uc_doldur(max_islem=6):
+    """Uç verisi boş KAPALI işlemleri (açılıştan kapanışa) 1 dakikalık mumlarla doldurur; döngü başına en çok max_islem işlem."""
+    try:
+        veri_onbellegini_temizle()
+        df = islem_gecmisi_getir(sheet_guncelle=False).copy()
+        if df is None or df.empty or "En_Yuksek_Fiyat" not in df.columns:
+            return 0
+        kapali = durum_kapali_maskesi(df["Durum"])
+        eksik = df[kapali & df["En_Yuksek_Fiyat"].isna() & ~df["Islem_ID"].isin(_UC_DENENDI)]
+        yazilan = 0
+        for i in eksik.index[:max_islem]:
+            _UC_DENENDI.add(int(df.at[i, "Islem_ID"]))
+            bas, bit = _tr_str_ms(df.at[i, "Acilis_Zamani"]), _tr_str_ms(df.at[i, "Kapanis_Zamani"])
+            if not bas or not bit or bit <= bas:
+                continue
+            satir = df.loc[i].copy()
+            satir["Takip_Son_Ms"], satir["En_Yuksek_Fiyat"], satir["En_Dusuk_Fiyat"] = np.nan, np.nan, np.nan
+            sonuc = _uc_hesapla_satir(satir, mumlar=_dk_mumlar_aralik(df.at[i, "Coin"], bas, bit), bit_ms=bit)
+            if sonuc and sonuc.get("son_ms") and sonuc["son_ms"] > bas:
+                yazilan += int(_uc_yaz_satir(df, i, sonuc))
+        if yazilan:
+            dataframe_guncelle_gsheets(df)
+        return yazilan
+    except Exception as e:
+        print(f"Geçmiş uç doldurma hatası: {e}")
+        return 0
 
 def _islem_acik_mi(durum):
     return not bool(durum_kapali_maskesi(pd.Series([durum])).iloc[0])
@@ -1796,7 +1942,12 @@ def manuel_islem_kapat(islem_id, anlik_kapatma_fiyati, kapatilacak_miktar=None):
                 "Seviye_Zamani": "-",
                 "MAE_Yuzde": "",
                 "MFE_Yuzde": "",
+                **{k_: "" for k_ in UC_TAKIP_KOLONLARI},
             }])
+            # Kısmi kapanan parça, işlemin o ana kadarki uç verisini devralır.
+            _uc_yaz_satir(df, idx[0], _uc_hesapla_satir(df.loc[idx[0]]))
+            for k_ in ["MAE_Yuzde", "MFE_Yuzde"] + UC_TAKIP_KOLONLARI:
+                yeni_kapali_kayit.at[0, k_] = df.at[idx[0], k_]
 
             kalan_miktar = mevcut_miktar - kapatilacak_miktar
             df.at[idx[0], "Islem_Miktari"] = round(kalan_miktar, 2)
@@ -1812,6 +1963,7 @@ def manuel_islem_kapat(islem_id, anlik_kapatma_fiyati, kapatilacak_miktar=None):
         else:
             net_kar = mevcut_miktar * lev * fark_yuzde - cikis_komisyonu(mevcut_miktar, False, lev)
             durum_metni = "Kapandi (Zarar)" if net_kar < 0 else "Kapandi (Kar)"
+            _uc_yaz_satir(df, idx[0], _uc_hesapla_satir(df.loc[idx[0]]))   # son uç verisi (kapanışa kadar)
             df.at[idx[0], "Durum"] = durum_metni
             df.at[idx[0], "Kapanis_Zamani"] = suan_tr
             df.at[idx[0], "Net_Kar_Zarar"] = float(round(net_kar, 2))
@@ -1869,6 +2021,26 @@ def otomatik_stop_kar_kontrolu(df_arg, ortak_fiyat_havuzu=None):
     adaylar = []
     simdi_ms = int(time.time() * 1000)
     dk_mumlar = {}   # coin -> (limit, df): 1 dakikalık mumlar, coin başına tek istek
+
+    # --- İŞLEM BOYUNCA UÇ TAKİBİ: açık işlemlerin en yüksek/en düşük fiyatı, takibin kaldığı yerden devam eder.
+    uc_mumlar, uc_sonuc, uc_degisti = {}, {}, False
+    try:
+        _acik_satirlar = [(ix_, r_) for ix_, r_ in df_arg.iterrows() if _islem_acik_mi(r_["Durum"])]
+        _coin_bas = {}
+        for _, r_ in _acik_satirlar:
+            b_ = _uc_baslangic_ms(r_)
+            if b_:
+                _coin_bas[r_["Coin"]] = min(b_, _coin_bas.get(r_["Coin"], b_))
+        for c_, b_ in _coin_bas.items():
+            uc_mumlar[c_] = _dk_mumlar_aralik(c_, b_)
+        for _, r_ in _acik_satirlar:
+            if r_["Coin"] in uc_mumlar:
+                s_ = _uc_hesapla_satir(r_, mumlar=uc_mumlar[r_["Coin"]])
+                if s_:
+                    uc_sonuc[int(r_["Islem_ID"])] = s_
+                    uc_degisti = uc_degisti or bool(s_.get("degisti"))
+    except Exception as e_uc:
+        print(f"Uç takip ön hazırlık hatası: {e_uc}")
     for idx, row in df_arg.iterrows():
         if not _islem_acik_mi(row["Durum"]):
             continue
@@ -1891,22 +2063,36 @@ def otomatik_stop_kar_kontrolu(df_arg, ortak_fiyat_havuzu=None):
             sonuc_d = matris_motoru.dokunus_bul(dk_df, "Long" in yon, stop_f, kar_al_f, baslangic_ms)
             if sonuc_d is not None:
                 hedefe_ = (sonuc_d[0] == "hedef")
-                adaylar.append((islem_id, hedefe_, kar_al_f if hedefe_ else stop_f))
+                adaylar.append((islem_id, hedefe_, kar_al_f if hedefe_ else stop_f, int(sonuc_d[1])))
             continue
 
         anl_f = ortak_fiyat_havuzu.get(coin, fiyat_cek_binance(coin)) if ortak_fiyat_havuzu is not None else fiyat_cek_binance(coin)
         if "Long" in yon:
             if anl_f <= stop_f:
-                adaylar.append((islem_id, False, stop_f))
+                adaylar.append((islem_id, False, stop_f, None))
             elif anl_f >= kar_al_f:
-                adaylar.append((islem_id, True, kar_al_f))
+                adaylar.append((islem_id, True, kar_al_f, None))
         elif "Short" in yon:
             if anl_f >= stop_f:
-                adaylar.append((islem_id, False, stop_f))
+                adaylar.append((islem_id, False, stop_f, None))
             elif anl_f <= kar_al_f:
-                adaylar.append((islem_id, True, kar_al_f))
+                adaylar.append((islem_id, True, kar_al_f, None))
 
     if not adaylar:
+        # Kapanış yok: değişen uçlar seyrek aralıkla Sheets'e yazılır (kota ve yarış durumunu azaltmak için).
+        if uc_sonuc and uc_degisti and (time.time() - _UC_YAZIM["t"]) >= UC_YAZIM_ARALIK_SN and _UC_KILIT.acquire(blocking=False):
+            try:
+                veri_onbellegini_temizle()
+                df_uc = islem_gecmisi_getir(sheet_guncelle=False).copy()
+                yazildi = False
+                for id_, s_ in uc_sonuc.items():
+                    ek_ = df_uc.index[df_uc["Islem_ID"] == id_]
+                    if len(ek_) and _islem_acik_mi(df_uc.at[ek_[0], "Durum"]):
+                        yazildi = _uc_yaz_satir(df_uc, ek_[0], s_) or yazildi
+                if yazildi and dataframe_guncelle_gsheets(df_uc):
+                    _UC_YAZIM["t"] = time.time()
+            finally:
+                _UC_KILIT.release()
         return
 
     veri_onbellegini_temizle()
@@ -1918,7 +2104,15 @@ def otomatik_stop_kar_kontrolu(df_arg, ortak_fiyat_havuzu=None):
     kasa_ilerleyen = toplam_kasa
     yazilacaklar = []
 
-    for islem_id, hedefe_ulasti, kapanis_fiyat_degeri in adaylar:
+    # Kapanmayan açık işlemlerin uç güncellemesi de bu yazıma eklenir.
+    _kapananlar = {a_[0] for a_ in adaylar}
+    for id_, s_ in uc_sonuc.items():
+        if id_ in _kapananlar:
+            continue
+        ek_ = df.index[df["Islem_ID"] == id_]
+        if len(ek_) and _islem_acik_mi(df.at[ek_[0], "Durum"]):
+            _uc_yaz_satir(df, ek_[0], s_)
+    for islem_id, hedefe_ulasti, kapanis_fiyat_degeri, temas_ms in adaylar:
         eslesen = df.index[df["Islem_ID"] == islem_id]
         if len(eslesen) == 0:
             continue
@@ -1935,6 +2129,8 @@ def otomatik_stop_kar_kontrolu(df_arg, ortak_fiyat_havuzu=None):
         net_kar = miktar * lev * fark_yuzde - cikis_komisyonu(miktar, hedefe_ulasti, lev)
         kasa_ilerleyen += net_kar
 
+        # Kapanış anındaki son uç verisi: temas mumuna kadar (temas yoksa şimdiye kadar) donar.
+        _uc_yaz_satir(df, i, _uc_hesapla_satir(df.loc[i], mumlar=uc_mumlar.get(coin), bit_ms=temas_ms))
         df.at[i, "Durum"] = "Kapandi (Kar)" if hedefe_ulasti else "Kapandi (Zarar)"
         df.at[i, "Kapanis_Zamani"] = suan_tr
         df.at[i, "Net_Kar_Zarar"] = float(round(net_kar, 2))
@@ -2031,6 +2227,7 @@ def arka_plan_dinleyicisi(durdur_olayi):
                 anlik_fiyat_havuzu[s] = fiyat_cek_binance(s)
             df_bg = islem_gecmisi_getir(sheet_guncelle=False)
             otomatik_stop_kar_kontrolu(df_bg, anlik_fiyat_havuzu)
+            gecmis_uc_doldur(max_islem=6)   # kapalı eski işlemlerin MAE/MFE ve uçları (döngü başına en çok 6 işlem)
         except Exception as e:
             print(f"Arka plan hata: {e}")
             bekleme = 10

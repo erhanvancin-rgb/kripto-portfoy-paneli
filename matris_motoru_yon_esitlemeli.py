@@ -33,6 +33,7 @@ Karar yapısı (her pencere):
   KAPI      = trend verimliliği düşükse (testere / yatay) puan 50'ye çekilir
 Çoklu süre teyidi: baskın yönü destekleyen sürelerin ağırlık toplamı büyükse tüm pencereler güçlenir.
 """
+import time
 import numpy as np
 import pandas as pd
 
@@ -116,7 +117,7 @@ EMA_KESISIM_MUM = 3           # EMA7/EMA14 kesişimi son kaç mumda "taze" sayı
 # !! 50 ve 100 satırları GEÇİCİDİR (eski çan eğrisinin şekli 75 noktasına ölçeklenmiştir).
 # !! Kesinleşen tablo elinizdeyse yalnızca bu üç satırı (veya satır ekleyerek) değiştirin; başka yere dokunmak gerekmez.
 POZISYON_REFERANS_USDT = 5000.0
-RISK_HEDEF_TABLOSU_USDT = ((50.0, 18.00, 26.00), (75.0, 22.50, 32.50), (100.0, 16.20, 23.50))
+RISK_HEDEF_TABLOSU_USDT = ((50.0, 18.00, 26.00), (65.0, 20.00, 29.00), (75.0, 22.50, 32.50), (100.0, 16.20, 23.50))
 KOMISYON_TAKER_ORAN = 0.0005   # panel_v2.KOMISYON_TAKER ile aynı: giriş + stop çıkışı
 KOMISYON_MAKER_ORAN = 0.0002   # panel_v2.KOMISYON_MAKER ile aynı: hedef çıkışı
 # True : risk tutarı komisyon DAHİL toplam zarar, net hedef komisyon SONRASI kâr kabul edilir (panelin risk_kapasitesi() mantığı).
@@ -588,27 +589,51 @@ def trend_yonu_tespit(analizler, nokta=None):
     return yeni, bilgi
 
 
-# ------------------------------------------------------------------ YÖN SEÇİMİ (HİSTEREZİS)
-# Kısa pencerelere verilen yüksek ağırlık puanı hızlandırır ama yönün tek mumla gidip gelmesine yol açabilir.
-# Mevcut yön, karşı yönün puanı onu en az YON_HISTEREZIS puan geçmedikçe korunur.
-YON_HISTEREZIS = 3.5
-_SON_YON = {}   # {anahtar: "Long"/"Short"}; süreç yeniden başlayınca sıfırlanır (ilk çağrıda düz karşılaştırma)
+# ------------------------------------------------------------------ YÖN SEÇİMİ (YUMUŞATMA + ZAMAN ONAYI + BEKLEME)
+# Yön tek bir hesaplamayla değişmez. Karşı yön, YUMUŞATILMIŞ puanlarda en az YON_HISTEREZIS puan öndeyse VE bu üstünlük
+# kesintisiz YON_ONAY_SN saniye sürerse VE son yön değişiminden beri YON_BEKLEME_SN geçmişse yön çevrilir.
+# İstisna: gerçek dönüş / dönüş noktası kararı (zorla) hem ham puanlar o yönü gösteriyorsa beklemeden çevirir.
+YON_HISTEREZIS = 5.0     # karşı yön en az bu kadar puan öne geçmeli
+YON_ONAY_SN = 180        # üstünlük en az bu süre kesintisiz sürmeli (yenileme ~1 dk ise ~3 ölçüm)
+YON_BEKLEME_SN = 600     # iki yön değişimi arası asgari süre
+YON_EMA_ALFA = 0.40      # puan yumuşatma: yeni ölçümün ağırlığı
+_YON_DURUM = {}          # {anahtar: {"yon","t_degisim","t_karsi","l","s"}}; süreç yeniden başlayınca sıfırlanır
 
-def yon_sec(anahtar, nihai_long, nihai_short, histerezis=None, zorla=None):
-    """(yön, puan) döndürür. anahtar: coin sembolü gibi kalıcı bir ad; None ise histerezis uygulanmaz."""
+
+def yon_sec(anahtar, nihai_long, nihai_short, histerezis=None, zorla=None, simdi=None):
+    """(yön, puan) döndürür. puan, seçilen yönün yumuşatılmış puanıdır. anahtar=None ise durumsuz düz karşılaştırma."""
     h = YON_HISTEREZIS if histerezis is None else float(histerezis)
+    t = time.time() if simdi is None else float(simdi)
     ham = "Long" if nihai_long >= nihai_short else "Short"
-    onceki = _SON_YON.get(anahtar) if anahtar is not None else None
-    if zorla in ("Long", "Short") and zorla == ham:
-        yon = ham          # gerçek dönüş / dönüş noktası kararı: histerezis beklenmez
-    elif onceki in ("Long", "Short") and onceki != ham:
-        fark = (nihai_long - nihai_short) if ham == "Long" else (nihai_short - nihai_long)
-        yon = ham if fark >= h else onceki
+    if anahtar is None:
+        return ham, round(float(max(nihai_long, nihai_short)), 2)
+    d = _YON_DURUM.get(anahtar)
+    if d is None:
+        _YON_DURUM[anahtar] = {"yon": ham, "t_degisim": t - YON_BEKLEME_SN, "t_karsi": None,
+                               "l": float(nihai_long), "s": float(nihai_short)}
+        return ham, round(float(max(nihai_long, nihai_short)), 2)
+    a = YON_EMA_ALFA
+    d["l"] = a * float(nihai_long) + (1.0 - a) * d["l"]
+    d["s"] = a * float(nihai_short) + (1.0 - a) * d["s"]
+    mevcut = d["yon"]
+    if zorla in ("Long", "Short") and zorla == ham and zorla != mevcut:
+        d["yon"], d["t_degisim"], d["t_karsi"] = zorla, t, None      # güçlü dönüş: beklemeden
+        d["l"], d["s"] = float(nihai_long), float(nihai_short)       # yumuşatma yeni yöne hizalanır
     else:
-        yon = ham
-    if anahtar is not None:
-        _SON_YON[anahtar] = yon
-    return yon, round(float(nihai_long if yon == "Long" else nihai_short), 2)
+        yumus_ham = "Long" if d["l"] >= d["s"] else "Short"
+        if yumus_ham != mevcut:
+            fark = (d["l"] - d["s"]) if yumus_ham == "Long" else (d["s"] - d["l"])
+            if fark >= h:
+                if d["t_karsi"] is None:
+                    d["t_karsi"] = t
+                if (t - d["t_karsi"]) >= YON_ONAY_SN and (t - d["t_degisim"]) >= YON_BEKLEME_SN:
+                    d["yon"], d["t_degisim"], d["t_karsi"] = yumus_ham, t, None
+            else:
+                d["t_karsi"] = None       # üstünlük kesildi: onay sayacı sıfırlanır
+        else:
+            d["t_karsi"] = None
+    yon = d["yon"]
+    return yon, round(float(d["l"] if yon == "Long" else d["s"]), 2)
 
 
 # ------------------------------------------------------------------ MATRİS
@@ -877,7 +902,13 @@ def otomatik_islem_kontrol(df, yon, atr_asiri=2.2, ani_sicrama=2.5, seviye_atr=0
 #        MIN_HEDEF_STOP_KATI katının altına düşmez (ve tablo hedefini de aşmaz).
 # False: hedef puan tablosundaki değerde kalır, direnç/destek hedefi hiç kısaltmaz.
 HEDEF_DIRENC_KISALTMA = True
-MIN_HEDEF_STOP_KATI = 1.5
+# --- HEDEF HER ZAMAN RİSKİN ÜSTÜNDE: net hedef / toplam risk (komisyon dahil) en az RR_MIN_NET olur.
+# İşlem verisi (83 işlem): stop ATR/pivot ile tablonun ortalama 1,6 katına (3,4 katına kadar) genişliyor, hedef
+# tabloda sabit kalıyordu; 49 işlemde net hedef riskin altındaydı. Artık stop bir bantta tutulur, hedef riskten türetilir.
+RR_MIN_NET = 1.25      # net hedef >= 1,25 x risk
+STOP_MIN_PCT = 0.32    # bundan dar stop piyasa gürültüsüne takılıyor (veride <%0,30 stoplarda kazanma %25)
+STOP_MAX_PCT = 0.55    # tavan; ATR daha genişse stop burada tutulur, hedef riskle birlikte büyür
+MIN_HEDEF_STOP_KATI = 1.5   # (eski) artık kullanılmıyor; alt sınır RR_MIN_NET'ten gelir
 
 def volatilite_stop_hedef(df, yon, giris, puan, atr_katsayi=1.6):
     """Yakın piyasa yapısı + ATR ile stop; hedefi yakın karşı seviyeye göre sınırlar.
@@ -938,12 +969,16 @@ def volatilite_stop_hedef(df, yon, giris, puan, atr_katsayi=1.6):
             alan = (giris-yakin_destek)/giris*100.0
             if alan > 0 and HEDEF_DIRENC_KISALTMA:
                 hedef = max(hedef, giris*(1-max(0.0, alan*0.90)/100.0))
-    if HEDEF_DIRENC_KISALTMA:
-        # Alt sınır: kısaltılmış hedef, stopun MIN_HEDEF_STOP_KATI katından (en fazla tablo hedefinden) küçük olamaz.
-        alt_mesafe = min(hedef_pct, MIN_HEDEF_STOP_KATI*yuzde_stop)
-        if abs(hedef-giris)/giris*100.0 < alt_mesafe:
-            hedef = giris*(1+alt_mesafe/100.0) if long else giris*(1-alt_mesafe/100.0)
-    hedef_mesafe = abs(hedef-giris)/giris*100.0
+    # STOP BANDI: genişleyen ATR/pivot stopu tavanda tutulur, çok dar stop tabana çekilir.
+    yuzde_stop = min(max(yuzde_stop, STOP_MIN_PCT), STOP_MAX_PCT)
+    stop = giris*(1-yuzde_stop/100.0) if long else giris*(1+yuzde_stop/100.0)
+    # HEDEF HER ZAMAN RİSKİN ÜSTÜNDE: net hedef = RR_MIN_NET x (stop + giriş/çıkış komisyonu) olacak şekilde alt sınır.
+    # Direnç/destek kısaltması ya da tablo hedefi bu sınırın altına düşemez; stop genişlerse hedef de büyür.
+    risk_pct = yuzde_stop + 2.0*KOMISYON_TAKER_ORAN*100.0
+    hedef_alt = RR_MIN_NET*risk_pct + (KOMISYON_TAKER_ORAN + KOMISYON_MAKER_ORAN)*100.0
+    hedef_mesafe_ham = abs(hedef-giris)/giris*100.0
+    hedef_mesafe = max(hedef_mesafe_ham, hedef_alt)
+    hedef = giris*(1+hedef_mesafe/100.0) if long else giris*(1-hedef_mesafe/100.0)
     # Risk/getiri yetersiz diye giriş REDDEDİLMEZ: stop/hedef puan tablosuna göre verilir, işlemi engelleyen mesaj yok.
     return float(stop), float(hedef), float(atr), float(yuzde_stop), ""
 

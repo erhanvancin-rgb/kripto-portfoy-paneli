@@ -909,9 +909,12 @@ def hafta_sonu_mu():
         return True
     return False
 
+MIN_PUAN_HAFTA_ICI = 65.0
+MIN_PUAN_HAFTA_SONU = 68.0
+
 def aktif_min_puan_esigi_getir():
-    # Hafta sonu eşiği 55, hafta içi 50
-    return 55.0 if hafta_sonu_mu() else 50.0
+    # İşlem verisi (83 işlem): puan < 65 olan 42 işlem net -195 $, puan >= 65 olan 41 işlem net +342 $ (kazanma %67).
+    return MIN_PUAN_HAFTA_SONU if hafta_sonu_mu() else MIN_PUAN_HAFTA_ICI
 
 def hafizayi_oku():
     if os.path.exists(HAFIZA_DOSYASI):
@@ -1976,7 +1979,7 @@ def otomatik_stop_kar_kontrolu(df_arg, ortak_fiyat_havuzu=None):
 
 def trend_asamasini_ve_ikon_belirle(puan, aktif_yon):
     hsonu = hafta_sonu_mu()
-    min_esik = 55.0 if hsonu else 50.0
+    min_esik = aktif_min_puan_esigi_getir()   # işlem açma eşiğiyle aynı: altı 'Nötr (Beklemede)' görünür
 
     if puan < min_esik:
         return "Nötr (Beklemede)", 1.0, False, False
@@ -2059,7 +2062,7 @@ arka_plan_thread = botu_baslat_bir_kez()
 
 st.title("Piyasa Genel Bakış")
 min_esik_bilgi = aktif_min_puan_esigi_getir()
-mod_bilgi_metni = "Hafta Sonu Modu (Min Eşik: 55)" if hafta_sonu_mu() else "Hafta İçi Normal Mod (Min Eşik: 50)"
+mod_bilgi_metni = f"Hafta Sonu Modu (Min Eşik: {MIN_PUAN_HAFTA_SONU:g})" if hafta_sonu_mu() else f"Hafta İçi Normal Mod (Min Eşik: {MIN_PUAN_HAFTA_ICI:g})"
 st.caption(f"Oransal Matris Omurgası + EMA, RSI Mıknatısı & Fib Katkıları | ⚙️ **{mod_bilgi_metni}**")
 
 if "kasa_islem_acik" not in st.session_state:

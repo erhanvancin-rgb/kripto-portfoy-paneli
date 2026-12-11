@@ -731,6 +731,51 @@ def birlesik_endeks(coin_dfleri):
 
 
 # ------------------------------------------------------------------ STOP / HEDEF DOKUNUŞU
+def uc_takip(mumlar, long_mi, giris, onceki=None, baslangic_ms=None, bitis_ms=None, simdi_ms=None):
+    """İşlem boyunca en yüksek / en düşük fiyatı 1 dakikalık mumların High/Low değerlerinden izler (fitiller dahil).
+
+    onceki: {"ust","ust_ms","alt","alt_ms"} (önceki takipten devam; yoksa giriş fiyatından başlar)
+    Yalnızca (baslangic_ms, bitis_ms] aralığında AÇILIŞ zamanı olan mumlar işlenir; bitis_ms=None ise hepsi.
+    simdi_ms verilirse oluşmakta olan (kapanmamış) mum uçlara dahil edilir ama son_ms onun ÖNCESİNDE kalır;
+    böylece sonraki takip aynı mumu yeniden okur ve dakika içindeki yeni uçları kaçırmaz.
+    Dönüş: {"ust","ust_ms","alt","alt_ms","son_ms","mae","mfe","degisti"} (mae/mfe: giriş fiyatına göre %, >= 0)."""
+    giris = float(giris)
+    o = dict(onceki or {})
+    ust = float(o["ust"]) if o.get("ust") not in (None, "") and not pd.isna(o.get("ust")) else giris
+    alt = float(o["alt"]) if o.get("alt") not in (None, "") and not pd.isna(o.get("alt")) else giris
+    ust_ms = o.get("ust_ms") if o.get("ust_ms") not in (None, "") and not pd.isna(o.get("ust_ms")) else baslangic_ms
+    alt_ms = o.get("alt_ms") if o.get("alt_ms") not in (None, "") and not pd.isna(o.get("alt_ms")) else baslangic_ms
+    son_ms = baslangic_ms
+    degisti = False
+    if mumlar is not None and len(mumlar) > 0 and baslangic_ms is not None:
+        zs = mumlar["timestamp"]
+        if np.issubdtype(zs.dtype, np.number):
+            ms = zs.astype("int64").values
+        else:
+            ms = ((pd.to_datetime(zs, utc=True) - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(milliseconds=1)).values.astype("int64")
+        hi = mumlar["High"].astype(float).values
+        lo = mumlar["Low"].astype(float).values
+        sec = ms > int(baslangic_ms)
+        if bitis_ms is not None:
+            sec &= ms <= int(bitis_ms)
+        if sec.any():
+            idx = np.where(sec)[0]
+            i_ust, i_alt = idx[int(np.argmax(hi[idx]))], idx[int(np.argmin(lo[idx]))]
+            if hi[i_ust] > ust:
+                ust, ust_ms, degisti = float(hi[i_ust]), int(ms[i_ust]), True
+            if lo[i_alt] < alt:
+                alt, alt_ms, degisti = float(lo[i_alt]), int(ms[i_alt]), True
+            kapali = idx if simdi_ms is None else idx[ms[idx] + 60000 <= int(simdi_ms)]
+            if len(kapali):
+                son_ms = int(ms[kapali].max())
+    if long_mi:
+        mae, mfe = (giris - alt) / giris * 100.0, (ust - giris) / giris * 100.0
+    else:
+        mae, mfe = (ust - giris) / giris * 100.0, (giris - alt) / giris * 100.0
+    return {"ust": ust, "ust_ms": ust_ms, "alt": alt, "alt_ms": alt_ms, "son_ms": son_ms,
+            "mae": max(0.0, mae), "mfe": max(0.0, mfe), "degisti": degisti}
+
+
 def dokunus_bul(mumlar, long_mi, stop, hedef, baslangic_utc_ms):
     if mumlar is None or len(mumlar) == 0:
         return None

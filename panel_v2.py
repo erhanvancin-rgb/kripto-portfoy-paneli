@@ -909,11 +909,11 @@ def hafta_sonu_mu():
         return True
     return False
 
-MIN_PUAN_HAFTA_ICI = 65.0
-MIN_PUAN_HAFTA_SONU = 68.0
+MIN_PUAN_HAFTA_ICI = 63.0
+MIN_PUAN_HAFTA_SONU = 68.0   # hafta sonu: yalnızca 8 işlemlik veri var, hafta içi eşik + 5 kuralı korunuyor (istatistiksel olarak doğrulanmadı)
 
 def aktif_min_puan_esigi_getir():
-    # İşlem verisi (83 işlem): puan < 65 olan 42 işlem net -195 $, puan >= 65 olan 41 işlem net +342 $ (kazanma %67).
+    # Hafta içi 75 işlem eşik taraması: net kâr 62-63'te zirve (+388 $), işlem başına ort. kâr 63-66 arası düz (~10 $); 63 seçildi.
     return MIN_PUAN_HAFTA_SONU if hafta_sonu_mu() else MIN_PUAN_HAFTA_ICI
 
 def hafizayi_oku():
